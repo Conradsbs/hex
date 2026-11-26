@@ -91,9 +91,9 @@ impl ModelSlot {
                 #[cfg(target_os = "macos")]
                 let backend = None;
                 HeldState::Loaded {
-                    selection: model.gguf_selection().cloned(),
+                    selection: model.held_selection().cloned(),
                     backend,
-                    streams: model.stream_options().is_some(),
+                    streams: model.can_stream(),
                 }
             }
             Self::Parked { selection, streams } => HeldState::Parked {

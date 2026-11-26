@@ -130,7 +130,30 @@ pub(super) fn entries(ui: &Ui) -> Vec<Entry> {
     if caps.os != platform::Os::Macos {
         add(g, "speech-engine", true, tr("Speech engine"), "");
     }
+    add(
+        g,
+        "cloud-api-key-assemblyai",
+        true,
+        tr("AssemblyAI API key"),
+        tr("Cloud speech-to-text API key for AssemblyAI Streaming v3"),
+    );
+    add(
+        g,
+        "cloud-api-key-xai-grok",
+        true,
+        tr("xAI Grok API key"),
+        tr("Cloud speech-to-text API key for xAI Grok STT"),
+    );
     add(g, "while-dictating", true, tr("While dictating"), "");
+    if caps.os == platform::Os::Macos {
+        add(
+            g,
+            "mute-other-apps-mic",
+            true,
+            tr("Mute microphone in other apps"),
+            tr("Prevents apps like Zoom or Discord from hearing you while dictating"),
+        );
+    }
     if ui.settings.recording_audio_behavior == RecordingAudioBehavior::Duck {
         add(
             g,

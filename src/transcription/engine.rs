@@ -40,6 +40,8 @@ pub(crate) type Background = Box<dyn FnOnce(Option<&mut Model>) + Send>;
 /// A healthy finish decodes at most a couple of seconds of buffered audio.
 /// Past this the stream is aborted and the clip is transcribed offline.
 const STREAM_FINISH_DEADLINE: Duration = Duration::from_millis(1_500);
+/// Cloud WebSocket streams wait for network round-trip on `Terminate` / `audio.done`.
+const CLOUD_STREAM_FINISH_DEADLINE: Duration = Duration::from_millis(5_000);
 /// Audio fed past the clip's trimmed end (a release handled late) that the
 /// stream may still keep. The audio owner caps live feeding at the release
 /// plus the base tail (`DictationCapture::limit_stream_to`), but audio that
@@ -753,6 +755,11 @@ impl TranscriptionEngine {
             stream,
             clip,
             Box::new(|model, clip| {
+                if model.is_cloud() {
+                    return model
+                        .transcribe(&clip)
+                        .map_err(|error| format!("{error:#}"));
+                }
                 // Labs › Skip long pauses, asked as the run starts, then
                 // padding that follows the cut rather than being trimmed by
                 // a trailing pause (#1629).
@@ -814,13 +821,21 @@ impl TranscriptionEngine {
                 reply,
             }))
             .map_err(|_| eyre!("transcription engine stopped"))?;
+        let stream_finish = if self
+            .held_selection()
+            .is_some_and(|s| s.model.is_cloud())
+        {
+            self.deadlines.stream_finish.max(CLOUD_STREAM_FINISH_DEADLINE)
+        } else {
+            self.deadlines.stream_finish
+        };
         Ok(PendingTranscript {
             reply: receiver,
             cancel,
             stream_cancel,
             stalled: self.stalled.clone(),
             job,
-            stream_finish: self.deadlines.stream_finish,
+            stream_finish,
         })
     }
 
@@ -1003,9 +1018,13 @@ pub(crate) fn held<'a>(
     selection: &crate::transcription::models::TranscriptionSelection,
 ) -> Option<&'a mut HeldModel> {
     #[cfg(target_os = "macos")]
-    let model = model
-        .active()
-        .filter(|model| matches!(model, crate::transcription::Transcriber::Gguf(_)))?;
+    let model = model.active().filter(|model| {
+        matches!(
+            model,
+            crate::transcription::Transcriber::Gguf(_)
+                | crate::transcription::Transcriber::Cloud(_)
+        )
+    })?;
     model.matches_selection(selection).then_some(model)
 }
 
@@ -1351,6 +1370,10 @@ impl Worker {
         commands: &Receiver<Command>,
         next: &mut VecDeque<Command>,
     ) {
+        if self.model().is_some_and(|model| model.is_cloud()) {
+            self.cloud_stream(id, cancel, partials, commands, next);
+            return;
+        }
         let options = self
             .model()
             .and_then(|model| model.stream_options().cloned());
@@ -1460,40 +1483,6 @@ impl Worker {
                 next.push_back(command);
             }
             Err(error) => tracing::warn!(%error, "could not begin a live stream"),
-        }
-    }
-
-    /// Drives one yielding stream until it finishes, is cancelled, or any
-    /// command that is not its own, background, or foreground work arrives;
-    /// that command is handled next.
-    fn yielding_stream(
-        &mut self,
-        id: u64,
-        cancel: &CancelToken,
-        yielding: Yielding,
-        commands: &Receiver<Command>,
-        next: &mut VecDeque<Command>,
-    ) {
-        if cancel.is_cancelled() {
-            return;
-        }
-        let options = self
-            .model()
-            .and_then(|model| model.stream_options().cloned());
-        let Some(options) = options else {
-            return;
-        };
-        self.running.enter(cancel);
-        let Some(model) = self.slot.model_mut() else {
-            return;
-        };
-        let ended = model.with_stream(&options, cancel, |stream| {
-            drive_yielding(id, stream, commands, yielding, next)
-        });
-        match ended {
-            Ok(Some(command)) => next.push_back(command),
-            Ok(None) => {}
-            Err(error) => tracing::warn!(%error, "could not begin a yielding stream"),
         }
     }
 

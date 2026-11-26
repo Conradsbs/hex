@@ -23,6 +23,7 @@ pub(crate) mod linger;
 #[cfg(any(target_os = "windows", test))]
 mod mix_format;
 mod open;
+pub(crate) mod other_apps_mic_mute;
 pub(crate) mod output_ducking;
 pub(crate) mod output_route;
 mod overloads;

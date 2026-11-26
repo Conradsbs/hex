@@ -84,11 +84,24 @@ pub enum ModelRuntime {
     /// A GGUF file: the catalog's pinned artifact, or an import's own.
     Gguf(Cow<'static, GgufArtifact>),
     AppleSpeech,
+    /// A cloud streaming + batch transcription provider requiring a user API key.
+    Cloud(super::cloud::CloudProvider),
 }
 
 impl ModelRuntime {
     pub fn is_gguf(&self) -> bool {
         matches!(self, Self::Gguf(_))
+    }
+
+    pub fn is_cloud(&self) -> bool {
+        matches!(self, Self::Cloud(_))
+    }
+
+    pub fn cloud_provider(&self) -> Option<super::cloud::CloudProvider> {
+        match self {
+            Self::Cloud(provider) => Some(*provider),
+            _ => None,
+        }
     }
 }
 
@@ -138,6 +151,7 @@ impl ModelDefinition {
     pub(crate) fn available_where(&self, k_quants: bool) -> bool {
         match (&self.runtime, self.id) {
             (ModelRuntime::AppleSpeech, _) => false,
+            (ModelRuntime::Cloud(_), _) => true,
             (ModelRuntime::Gguf(_), TranscriptionModelId::Custom(id)) => {
                 super::custom_models::usable(id)
                     && (!super::custom_models::uses_k_quants(id) || k_quants)
@@ -222,6 +236,7 @@ impl ModelDefinition {
     pub fn size_label(&self) -> String {
         match &self.runtime {
             ModelRuntime::AppleSpeech => "Managed".into(),
+            ModelRuntime::Cloud(_) => "Cloud".into(),
             ModelRuntime::Gguf(artifact) if artifact.bytes >= 1_000_000_000 => {
                 format!("{:.1} GB", artifact.bytes as f64 / 1_000_000_000.0)
             }
@@ -237,7 +252,7 @@ impl ModelDefinition {
             ModelRuntime::Gguf(artifact) => {
                 super::readiness::vocabulary_use_for_architecture(artifact.architecture)
             }
-            ModelRuntime::AppleSpeech => VocabularyUse::None,
+            ModelRuntime::AppleSpeech | ModelRuntime::Cloud(_) => VocabularyUse::None,
         }
     }
 
@@ -262,7 +277,7 @@ impl ModelDefinition {
     pub fn download_bytes(&self) -> Option<u64> {
         match &self.runtime {
             ModelRuntime::Gguf(artifact) => Some(artifact.bytes),
-            ModelRuntime::AppleSpeech => None,
+            ModelRuntime::AppleSpeech | ModelRuntime::Cloud(_) => None,
         }
     }
 }
@@ -552,6 +567,28 @@ pub const MODELS: &[ModelDefinition] = &[
         // its seven languages it hears, so it is offered under Auto even
         // though its pinned file leaves stt.capability.lang_detect off.
         accepts_language_hint: false,
+        supports_language_detection: true,
+    },
+    ModelDefinition {
+        id: TranscriptionModelId::AssemblyAiStreaming,
+        name: text("AssemblyAI Streaming"),
+        realtime: "Cloud",
+        word_error_rate: None,
+        streams: true,
+        runtime: ModelRuntime::Cloud(super::cloud::CloudProvider::AssemblyAi),
+        languages: languages(&["*"]),
+        accepts_language_hint: true,
+        supports_language_detection: true,
+    },
+    ModelDefinition {
+        id: TranscriptionModelId::XaiGrokStt,
+        name: text("xAI Grok STT"),
+        realtime: "Cloud",
+        word_error_rate: None,
+        streams: true,
+        runtime: ModelRuntime::Cloud(super::cloud::CloudProvider::XaiGrok),
+        languages: languages(&["*"]),
+        accepts_language_hint: true,
         supports_language_detection: true,
     },
     ModelDefinition {

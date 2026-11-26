@@ -8,6 +8,12 @@ pub(super) trait StreamFeed {
     fn feed(&mut self, samples: &[f32]) -> Result<(), String>;
     fn finalize(&mut self) -> Result<String, String>;
     fn partial(&self) -> Partial;
+    /// Whether the engine should periodically poll `feed(&[])` while idle
+    /// waiting for commands so remote streaming servers can deliver partials
+    /// during pauses in speech.
+    fn needs_poll(&self) -> bool {
+        false
+    }
     /// Raises the clip samples the opening check ignores. Only ever increases.
     fn raise_ignored_head(&mut self, _head: usize) {}
     /// Where the stream's text starts in the audio it heard, in milliseconds,
@@ -70,6 +76,24 @@ impl StreamFeed for transcribe_cpp::Stream<'_> {
             .into_iter()
             .map(str::to_string)
             .collect()
+    }
+}
+
+impl StreamFeed for crate::transcription::cloud::CloudStream {
+    fn feed(&mut self, samples: &[f32]) -> Result<(), String> {
+        crate::transcription::cloud::CloudStream::feed(self, samples)
+    }
+
+    fn finalize(&mut self) -> Result<String, String> {
+        crate::transcription::cloud::CloudStream::finalize(self)
+    }
+
+    fn partial(&self) -> Partial {
+        crate::transcription::cloud::CloudStream::partial(self)
+    }
+
+    fn needs_poll(&self) -> bool {
+        true
     }
 }
 
@@ -554,8 +578,32 @@ pub(super) fn drive_stream(
     let mut failure: Option<String> = None;
     let mut fed = 0_usize;
     loop {
-        let Ok(command) = commands.recv() else {
-            return StreamEnd::Disconnected;
+        let command = if stream.needs_poll() && failure.is_none() {
+            match commands.recv_timeout(Duration::from_millis(25)) {
+                Ok(command) => command,
+                Err(RecvTimeoutError::Timeout) => {
+                    match stream.feed(&[]) {
+                        Ok(()) => {
+                            if partials.is_some_and(|partials| partials.publish(stream.partial())) {
+                                stats.partials += 1;
+                            }
+                        }
+                        Err(error) => {
+                            failure = Some(format!("stream feed failed: {error}"));
+                            if let Some(partials) = partials {
+                                partials.publish(Partial::default());
+                            }
+                        }
+                    }
+                    continue;
+                }
+                Err(RecvTimeoutError::Disconnected) => return StreamEnd::Disconnected,
+            }
+        } else {
+            let Ok(command) = commands.recv() else {
+                return StreamEnd::Disconnected;
+            };
+            command
         };
         match command {
             Command::Feed { stream: s, samples } if s == id => {
@@ -697,6 +745,142 @@ pub(super) fn finish_stream(
         return Err("the stream returned no text".into());
     }
     Ok(text)
+}
+
+impl Worker {
+    pub(super) fn cloud_stream(
+        &mut self,
+        id: u64,
+        cancel: &CancelToken,
+        partials: Option<&Partials>,
+        commands: &Receiver<Command>,
+        next: &mut VecDeque<Command>,
+    ) {
+        self.running.enter(cancel);
+        let begun = Instant::now();
+        let mut stats = FeedStats::default();
+        let stalled = &self.stalled;
+        let Some(model) = self.slot.model_mut() else {
+            return;
+        };
+        let ended = match model.begin_cloud_stream() {
+            Some(Ok(mut cloud_stream)) => Ok(drive_stream(
+                id,
+                &mut cloud_stream,
+                commands,
+                stalled,
+                partials,
+                next,
+                &mut stats,
+            )),
+            Some(Err(error)) => Err(error),
+            None => Err("no cloud provider loaded".into()),
+        };
+        let FeedStats {
+            feed_ms,
+            feeds,
+            partials: changes,
+            ..
+        } = stats;
+        match ended {
+            Ok(StreamEnd::Finished {
+                result,
+                clip,
+                offline,
+                job,
+                started,
+            }) => {
+                tracing::info!(
+                    audio_ms = clip.len() / 16,
+                    stream_ms = begun.elapsed().as_millis(),
+                    feeds,
+                    feed_ms,
+                    partials = changes,
+                    finish_ms = started.elapsed().as_millis(),
+                    "finished cloud live stream"
+                );
+                match result {
+                    Ok(text) => job.finish(Ok(Transcribed {
+                        text,
+                        source: Source::Stream,
+                        finish_ms: started.elapsed().as_millis() as u64,
+                    })),
+                    Err(_) if job.cancel.is_cancelled() => {
+                        job.finish(Err("transcription was abandoned".into()));
+                    }
+                    Err(reason) => {
+                        tracing::warn!(
+                            %reason,
+                            "cloud live stream unusable; falling back to batch transcription"
+                        );
+                        self.offline(clip, offline, Source::Fallback(reason), started, job);
+                    }
+                }
+            }
+            Ok(StreamEnd::Cancelled) | Ok(StreamEnd::Disconnected) => {}
+            Ok(StreamEnd::Interrupted(command)) => {
+                if let Some(partials) = partials {
+                    partials.publish(Partial::default());
+                }
+                next.push_back(command);
+            }
+            Err(error) => tracing::warn!(%error, "could not begin cloud live stream"),
+        }
+    }
+
+    /// Drives one yielding stream until it finishes, is cancelled, or any
+    /// command that is not its own, background, or foreground work arrives;
+    /// that command is handled next.
+    pub(super) fn yielding_stream(
+        &mut self,
+        id: u64,
+        cancel: &CancelToken,
+        yielding: Yielding,
+        commands: &Receiver<Command>,
+        next: &mut VecDeque<Command>,
+    ) {
+        if cancel.is_cancelled() {
+            return;
+        }
+        if self.model().is_some_and(|model| model.is_cloud()) {
+            self.running.enter(cancel);
+            let Some(model) = self.slot.model_mut() else {
+                return;
+            };
+            match model.begin_cloud_stream() {
+                Some(Ok(mut cloud_stream)) => {
+                    if let Some(command) =
+                        drive_yielding(id, &mut cloud_stream, commands, yielding, next)
+                    {
+                        next.push_back(command);
+                    }
+                }
+                Some(Err(error)) => {
+                    tracing::warn!(%error, "could not begin a cloud yielding stream")
+                }
+                None => {}
+            }
+            return;
+        }
+        let options = self
+            .model()
+            .and_then(|model| model.stream_options().cloned());
+        let Some(options) = options else {
+            return;
+        };
+        self.running.enter(cancel);
+        let Some(model) = self.slot.model_mut() else {
+            return;
+        };
+        let ended = model.with_stream(&options, cancel, |stream| {
+            drive_yielding(id, stream, commands, yielding, next)
+        });
+        match ended {
+            Ok(Some(command)) => next.push_back(command),
+            Ok(None) => {}
+            Err(error) => tracing::warn!(%error, "could not begin a yielding stream"),
+        }
+    }
 }
 
 #[cfg(test)]

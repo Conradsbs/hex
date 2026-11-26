@@ -142,6 +142,11 @@ pub(super) const KEYS: &[Key] = &[
         "What other audio does while you dictate",
     ),
     key(
+        "mute_other_apps_mic_while_dictating",
+        Kind::Bool,
+        "Mute the microphone in other apps while dictating (macOS)",
+    ),
+    key(
         "recording_duck_volume",
         UNIT,
         "Fraction of original output volume while lowering audio, from 0 to 1",
@@ -321,6 +326,18 @@ pub(super) const KEYS: &[Key] = &[
         Kind::Json,
         "Recently used models, each with its language",
         "Hex records these as you switch models",
+    ),
+    read_only(
+        "cloud_stt.assemblyai_has_key",
+        Kind::Bool,
+        "Whether an AssemblyAI API key is stored in the OS secret store",
+        "Manage cloud API keys in Settings (stored in Keychain or an owner-only secret file, never in settings.json)",
+    ),
+    read_only(
+        "cloud_stt.xai_grok_has_key",
+        Kind::Bool,
+        "Whether an xAI Grok API key is stored in the OS secret store",
+        "Manage cloud API keys in Settings (stored in Keychain or an owner-only secret file, never in settings.json)",
     ),
     key(
         "vocabulary_boost",

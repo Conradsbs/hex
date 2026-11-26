@@ -134,7 +134,10 @@ impl LinuxDesktopHost {
         let tracked = selection.clone();
         let worker = std::thread::spawn(move || {
             (|| {
-                if installed_only {
+                if let Some(provider) = definition.runtime.cloud_provider() {
+                    crate::transcription::cloud::require_api_key(provider)
+                        .map_err(|error| color_eyre::eyre::eyre!(error))?;
+                } else if installed_only {
                     crate::transcription::models::ModelPreparationStage::Verifying
                         .store(&worker_stage);
                     crate::transcription::models::verify_installed(&definition, &worker_canceled)?;

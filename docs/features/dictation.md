@@ -3522,6 +3522,75 @@ present over native fullscreen TextEdit. This exercises the packaged renderer,
 not microphone capture or an installed-app update. The preview and disposable
 TextEdit process were stopped afterward.
 
+### Mute Microphone In Other Apps (macOS)
+
+Settings › General › Advanced › Output (`mute_other_apps_mic_while_dictating`,
+default **on** on macOS) stops conferencing and chat apps (Zoom, Discord, Meet)
+from hearing you while Hex dictates, without muting Hex's own capture.
+
+```ts
+Dictation starts (macOS)                  // dictate.mute-other-apps-mic
+├── Setting off -> do nothing to other apps' microphones
+└── Setting on -> RecordingEnvironmentController holds Effect::MuteOtherAppsMic
+    ├── Primary: kAudioDevicePropertyHogMode on active hardware input UID -> Hex PID
+    │   ├── Write restore token (mic-mute-restore.json) before engaging
+    │   └── End / cancel / Drop -> restore previous hog PID (-1), delete token
+    ├── Fallback (hog mode unsupported/refused) -> silence Hex Microphone + swap system default input
+    │   ├── Hex keeps capturing from real hardware device by UID (never Hex Microphone)
+    │   └── End / cancel / Drop -> restore previous default input UID, un-silence, delete token
+    └── Crash mid-dictation -> next launch reads mic-mute-restore.json and restores
+        ├── Restore succeeds -> remove token
+        └── Restore fails -> warn (no secrets) and keep token for next launch
+```
+
+Sources: `src/audio/other_apps_mic_mute.rs`, `src/audio/recording_environment.rs`,
+`src/audio/effect_holds.rs`, `src/audio/hex_microphone.rs`, `src/audio/stream.rs`,
+`src/macos_rune.rs`, `src/rune_ui/general.rs`.
+Checks: `audio::other_apps_mic_mute::tests` (7 deterministic mock-HAL tests
+covering default ON, setting OFF no-op, hog-mode acquire/restore, fallback
+default-input swap to silenced `Hex Microphone`, crash recovery via `mem::forget`
+and launch restore, and retry-on-failed-restore keeping the token).
+Proof limit: verified with mock HAL on Linux only; physical macOS CoreAudio
+device hog-mode support and live conferencing apps (Zoom/Discord/Meet) have not
+been exercised on Mac hardware in this pass.
+
+### Cloud Transcription Providers (AssemblyAI & xAI Grok)
+
+AssemblyAI Streaming v3 (`assemblyai_streaming`) and xAI Grok STT
+(`xai_grok_stt`) appear in the Speech model picker alongside local GGUF models.
+
+```ts
+Cloud STT provider selected               // dictate.cloud-stt
+├── Missing API key -> clear Settings error; no network connection or 401 loop
+└── Key stored (macOS Keychain / 0600 secrets file; never in settings.json)
+    ├── Live dictation -> WebSocket streaming via TranscriptionEngine (StreamFeed)
+    │   ├── AssemblyAI v3: wss://streaming.assemblyai.com/v3/ws?speech_model=assemblyai-stt-3-7-realtime&sample_rate=16000&encoding=pcm_s16le
+    │   │   ├── Header Authorization: <API_KEY> (no Bearer prefix), raw PCM s16le binary frames
+    │   │   └── Events: Begin, SpeechStarted, Turn (end_of_turn), Terminate -> Termination
+    │   └── xAI Grok STT: wss://api.x.ai/v1/stt?model=grok-voice-transcribe-2.0&encoding=pcm&sample_rate=16000&interim_results=true
+    │       ├── Header Authorization: Bearer <XAI_API_KEY>; waits for transcript.created before audio
+    │       └── Events: transcript.partial (is_final/speech_final), audio.done -> transcript.done
+    └── Offline / stream fallback -> REST batch endpoint
+        ├── AssemblyAI: POST /v2/upload + POST /v2/transcript + poll
+        └── xAI Grok: POST /v1/stt multipart (model=grok-voice-transcribe-2.0)
+```
+
+Settings › General › Advanced › Dictation (and inline under Speech model when a
+cloud provider is selected) provides password-masked API key fields with Save
+and Clear actions. `settings.json` stores only `cloud_stt.*_has_key` booleans;
+raw keys, `Authorization` headers, and `token=`/`api_key=` query parameters are
+redacted from errors and logs.
+Sources: `src/transcription/cloud/{mod,assemblyai,xai,ws,secrets}.rs`,
+`src/transcription/{definitions,models,engine,local_transcriber}.rs`,
+`src/rune_ui/general/cloud_keys.rs`.
+Checks: `transcription::cloud::tests` (9 tests covering loopback mock WS
+servers, raw PCM frames, xAI `transcript.created` gating, REST batch fallbacks,
+missing-key fail-fast, 0600 file permissions, `AppSettings` serialization
+without raw keys, secret redaction, and `TranscriptionEngine` live streaming).
+Proof limit: verified against local loopback mock WS/HTTP servers on Linux;
+live AssemblyAI/xAI endpoints and macOS Keychain runtime have not been exercised
+in this pass.
+
 ## Gaps And Constraints
 
 - **Physical input:** Fn/Globe, assistive input, remapped modifier sides, and

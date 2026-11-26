@@ -3,6 +3,7 @@ pub(crate) mod artifacts;
 pub(crate) mod background_priority;
 #[cfg(target_os = "macos")]
 pub(crate) mod benchmark;
+pub(crate) mod cloud;
 #[cfg(all(
     target_arch = "x86_64",
     any(target_os = "linux", target_os = "windows")
@@ -80,6 +81,7 @@ pub struct SpeechBackend {
 pub enum Transcriber {
     Gguf(Box<Parakeet>),
     AppleSpeech(AppleSpeech),
+    Cloud(cloud::CloudTranscriber),
 }
 
 #[cfg(target_os = "macos")]
@@ -101,6 +103,7 @@ impl Transcriber {
                 .map(Box::new)
                 .map(Self::Gguf),
             ModelRuntime::AppleSpeech => AppleSpeech::load(selection).map(Self::AppleSpeech),
+            ModelRuntime::Cloud(_) => cloud::CloudTranscriber::load(selection).map(Self::Cloud),
         }
     }
 
@@ -108,15 +111,16 @@ impl Transcriber {
         match self {
             Self::Gguf(model) => model.matches_selection(selection),
             Self::AppleSpeech(model) => model.matches_selection(selection),
+            Self::Cloud(model) => model.matches_selection(selection),
         }
     }
 
     /// Brings an idle GGUF model's weights back before audio arrives (see
-    /// [`Parakeet::prewarm`]). Apple Speech has no weights of Hex's to warm.
+    /// [`Parakeet::prewarm`]). Apple Speech and Cloud have no weights of Hex's to warm.
     pub fn prewarm(&mut self) -> Result<()> {
         match self {
             Self::Gguf(model) => model.prewarm(),
-            Self::AppleSpeech(_) => Ok(()),
+            Self::AppleSpeech(_) | Self::Cloud(_) => Ok(()),
         }
     }
 
@@ -129,6 +133,7 @@ impl Transcriber {
                 model.transcribe(&samples)
             }
             Self::AppleSpeech(model) => model.transcribe(&samples).map(|result| result.text),
+            Self::Cloud(model) => model.transcribe(&samples),
         }
     }
 
@@ -163,6 +168,7 @@ impl Transcriber {
                     })
             }
             Self::AppleSpeech(model) => model.transcribe(&samples),
+            Self::Cloud(model) => model.transcribe_timed(&samples),
         }
     }
 
@@ -176,6 +182,7 @@ impl Transcriber {
             }
             // Apple Speech segments the whole clip itself.
             Self::AppleSpeech(model) => model.transcribe(&samples),
+            Self::Cloud(model) => model.transcribe_timed(&samples),
         }
     }
 
@@ -185,6 +192,7 @@ impl Transcriber {
         match self {
             Self::Gguf(model) => model.timestamps(),
             Self::AppleSpeech(_) => crate::transcription::transcript::TimestampLevel::Segment,
+            Self::Cloud(model) => model.timestamps(),
         }
     }
 }
@@ -233,6 +241,37 @@ impl WarmTranscriber {
     pub(crate) fn gguf_selection(&self) -> Option<&TranscriptionSelection> {
         match &self.active {
             Some(Transcriber::Gguf(model)) => model.selection(),
+            _ => None,
+        }
+    }
+
+    /// The selection of the warm model when it is a GGUF or Cloud model.
+    pub(crate) fn held_selection(&self) -> Option<&TranscriptionSelection> {
+        match &self.active {
+            Some(Transcriber::Gguf(model)) => model.selection(),
+            Some(Transcriber::Cloud(model)) => Some(model.selection()),
+            _ => None,
+        }
+    }
+
+    /// Whether the warm model can stream (local GGUF streaming or cloud WS).
+    pub(crate) fn can_stream(&self) -> bool {
+        match &self.active {
+            Some(Transcriber::Gguf(model)) => model.stream_options().is_some(),
+            Some(Transcriber::Cloud(_)) => true,
+            _ => false,
+        }
+    }
+
+    /// Whether the warm model is a cloud provider.
+    pub(crate) fn is_cloud(&self) -> bool {
+        matches!(&self.active, Some(Transcriber::Cloud(_)))
+    }
+
+    /// Opens a live cloud WebSocket stream when the warm model is a cloud provider.
+    pub(crate) fn begin_cloud_stream(&self) -> Option<Result<cloud::CloudStream, String>> {
+        match &self.active {
+            Some(Transcriber::Cloud(model)) => Some(model.begin_stream()),
             _ => None,
         }
     }

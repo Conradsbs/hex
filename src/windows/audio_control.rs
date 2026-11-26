@@ -71,6 +71,7 @@ fn hold_effect(effect: Effect) -> HeldEffect {
         Effect::Mute => HeldEffect::Audio(suppress(WhileDictating::Mute)),
         Effect::Duck => HeldEffect::Audio(suppress(WhileDictating::Duck)),
         Effect::Pause => HeldEffect::Audio(suppress(WhileDictating::PauseMedia)),
+        Effect::MuteOtherAppsMic => HeldEffect::Audio(None),
     }
 }
 

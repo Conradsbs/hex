@@ -263,6 +263,7 @@ impl AudioInput {
         #[cfg(target_os = "macos")]
         watch_input_devices();
         let uid = device.id().ok().map(|id| id.id().to_owned());
+        super::other_apps_mic_mute::set_active_capture_device_uid(uid.as_deref(), &device_name);
         let restart_generation = audio_service_restart_generation();
         // Taken before the stream runs, so CoreAudio's real-time thread reads
         // an initialized clock.

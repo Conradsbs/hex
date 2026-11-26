@@ -48,6 +48,8 @@ pub enum TranscriptionModelId {
     NbWhisperMedium,
     KbWhisperMedium,
     GraniteSpeech5,
+    AssemblyAiStreaming,
+    XaiGrokStt,
     AppleSpeech,
     Custom(CustomModelId),
 }
@@ -87,9 +89,15 @@ impl TranscriptionModelId {
             Self::NbWhisperMedium => "nb_whisper_medium",
             Self::KbWhisperMedium => "kb_whisper_medium",
             Self::GraniteSpeech5 => "granite_speech_5",
+            Self::AssemblyAiStreaming => "assemblyai_streaming",
+            Self::XaiGrokStt => "xai_grok_stt",
             Self::AppleSpeech => "apple_speech",
             Self::Custom(id) => id.as_str(),
         }
+    }
+
+    pub const fn is_cloud(self) -> bool {
+        matches!(self, Self::AssemblyAiStreaming | Self::XaiGrokStt)
     }
 
     pub const fn is_custom(self) -> bool {
@@ -128,6 +136,8 @@ impl FromStr for TranscriptionModelId {
             "nb_whisper_medium" => Ok(Self::NbWhisperMedium),
             "kb_whisper_medium" => Ok(Self::KbWhisperMedium),
             "granite_speech_5" => Ok(Self::GraniteSpeech5),
+            "assemblyai_streaming" => Ok(Self::AssemblyAiStreaming),
+            "xai_grok_stt" => Ok(Self::XaiGrokStt),
             "apple_speech" => Ok(Self::AppleSpeech),
             _ => CustomModelId::parse(value)
                 .map(Self::Custom)
@@ -457,7 +467,7 @@ pub fn max_audio_chunk_samples(architecture: &str, max_audio_ms: i64) -> Option<
 
 pub fn model_path(model: &ModelDefinition) -> Result<PathBuf> {
     let ModelRuntime::Gguf(artifact) = &model.runtime else {
-        bail!("{} is managed by macOS and has no model path", model.name);
+        bail!("{} has no local model file path", model.name);
     };
     let managed = models_dir()?.join(artifact.local_name());
     // A catalog model another app downloaded (one already in use, or an
@@ -493,6 +503,7 @@ pub fn is_installed(model: &ModelDefinition, language: &str) -> bool {
         ModelRuntime::AppleSpeech => crate::apple_speech::AppleSpeech::is_ready(language),
         #[cfg(not(target_os = "macos"))]
         ModelRuntime::AppleSpeech => false,
+        ModelRuntime::Cloud(provider) => super::cloud::has_api_key(*provider),
     }
 }
 
@@ -1369,7 +1380,7 @@ mod tests {
             .iter()
             .filter_map(|model| match &model.runtime {
                 ModelRuntime::Gguf(artifact) => Some(artifact.as_ref()),
-                ModelRuntime::AppleSpeech => None,
+                ModelRuntime::AppleSpeech | ModelRuntime::Cloud(_) => None,
             })
             .chain([&SPEECH_DETECTOR_ARTIFACT]);
         for artifact in artifacts {
@@ -1403,10 +1414,12 @@ mod tests {
         // transcribe whole clips.
         let streaming = MODELS
             .iter()
-            .filter(|model| model.streams)
+            .filter(|model| model.streams && model.runtime.is_gguf())
             .map(|model| match &model.runtime {
                 ModelRuntime::Gguf(artifact) => artifact.variant.to_string(),
-                ModelRuntime::AppleSpeech => panic!("a streaming model has a GGUF artifact"),
+                ModelRuntime::AppleSpeech | ModelRuntime::Cloud(_) => {
+                    panic!("a local streaming model has a GGUF artifact")
+                }
             })
             .collect::<Vec<_>>();
         assert_eq!(

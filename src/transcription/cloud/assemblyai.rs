@@ -1,0 +1,395 @@
+//! AssemblyAI Streaming v3 WebSocket and pre-recorded REST fallback.
+//!
+//! Streaming v3 protocol:
+//! - Endpoint: `wss://streaming.assemblyai.com/v3/ws?speech_model=assemblyai-stt-3-7-realtime&sample_rate=16000&encoding=pcm_s16le`
+//! - Auth header: `Authorization: <API_KEY>` (no `Bearer` prefix)
+//! - Audio frames: raw 16 kHz mono signed 16-bit LE PCM binary frames (~50-100 ms)
+//! - Server events: `Begin`, `SpeechStarted`, `Turn`, `Termination`, `Error`
+//! - Clean end: send `{"type":"Terminate"}` and wait for `Termination`
+
+use std::time::{Duration, Instant};
+
+use serde::Deserialize;
+
+use super::secrets::SecretString;
+use super::ws::{CloudWsTransport, TungsteniteTransport, WsIncoming};
+use super::{encode_pcm_s16le, encode_wav_16k_mono, join_transcript, redact_secrets};
+use crate::transcription::engine::Partial;
+
+pub const DEFAULT_WS_BASE: &str = "wss://streaming.assemblyai.com/v3/ws";
+pub const DEFAULT_REST_BASE: &str = "https://api.assemblyai.com/v2";
+pub const SPEECH_MODEL: &str = "assemblyai-stt-3-7-realtime";
+
+/// 50 ms of 16 kHz mono PCM (800 samples = 1600 bytes).
+const MIN_CHUNK_SAMPLES: usize = 800;
+/// 100 ms of 16 kHz mono PCM (1600 samples = 3200 bytes).
+const MAX_CHUNK_SAMPLES: usize = 1_600;
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+const FINALIZE_TIMEOUT: Duration = Duration::from_secs(4);
+const REST_POLL_INTERVAL: Duration = Duration::from_millis(300);
+const REST_POLL_DEADLINE: Duration = Duration::from_secs(60);
+
+pub fn streaming_url(base: &str) -> String {
+    let sep = if base.contains('?') { '&' } else { '?' };
+    format!("{base}{sep}speech_model={SPEECH_MODEL}&sample_rate=16000&encoding=pcm_s16le")
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "type")]
+enum ServerEvent {
+    Begin {
+        #[allow(dead_code)]
+        id: Option<String>,
+    },
+    SpeechStarted {},
+    Turn {
+        #[serde(default)]
+        transcript: String,
+        #[serde(default)]
+        end_of_turn: bool,
+    },
+    Termination {
+        #[allow(dead_code)]
+        audio_duration_seconds: Option<f64>,
+    },
+    Error {
+        #[serde(default)]
+        error: Option<String>,
+        #[serde(default)]
+        message: Option<String>,
+    },
+}
+
+pub struct AssemblyAiStream {
+    transport: Box<dyn CloudWsTransport>,
+    secret: String,
+    pcm_buffer: Vec<f32>,
+    committed: Vec<String>,
+    tentative: String,
+    terminated: bool,
+    error: Option<String>,
+}
+
+impl AssemblyAiStream {
+    pub fn connect(ws_base: &str, api_key: &SecretString) -> Result<Self, String> {
+        let url = streaming_url(ws_base);
+        let key = api_key.expose();
+        // AssemblyAI v3 requires `Authorization: <API_KEY>` with NO Bearer prefix.
+        let transport = TungsteniteTransport::connect(
+            &url,
+            &[("Authorization", key)],
+            vec![key.to_owned()],
+        )?;
+        Self::from_transport(Box::new(transport), key.to_owned())
+    }
+
+    pub fn from_transport(
+        mut transport: Box<dyn CloudWsTransport>,
+        secret: String,
+    ) -> Result<Self, String> {
+        // Wait briefly for the initial `Begin` event if the server sends it
+        // right after upgrade; accept `Turn` / `SpeechStarted` too.
+        let mut stream = Self {
+            transport: Box::new(NoopTransport),
+            secret,
+            pcm_buffer: Vec::new(),
+            committed: Vec::new(),
+            tentative: String::new(),
+            terminated: false,
+            error: None,
+        };
+        if let Some(msg) = transport.recv_timeout(HANDSHAKE_TIMEOUT)? {
+            stream.handle_incoming(msg)?;
+        }
+        stream.transport = transport;
+        Ok(stream)
+    }
+
+    pub fn feed(&mut self, samples: &[f32]) -> Result<(), String> {
+        if let Some(error) = &self.error {
+            return Err(error.clone());
+        }
+        if self.terminated {
+            return Err("AssemblyAI stream already terminated".into());
+        }
+        self.pcm_buffer.extend_from_slice(samples);
+        while self.pcm_buffer.len() >= MIN_CHUNK_SAMPLES {
+            let take = self.pcm_buffer.len().min(MAX_CHUNK_SAMPLES);
+            let chunk: Vec<f32> = self.pcm_buffer.drain(..take).collect();
+            let bytes = encode_pcm_s16le(&chunk);
+            self.transport.send_binary(bytes)?;
+        }
+        self.drain_incoming()
+    }
+
+    pub fn finalize(&mut self) -> Result<String, String> {
+        if let Some(error) = &self.error {
+            return Err(error.clone());
+        }
+        // Flush any remaining buffered samples padded to the 50 ms floor if needed.
+        if !self.pcm_buffer.is_empty() {
+            let mut rest = std::mem::take(&mut self.pcm_buffer);
+            if rest.len() < MIN_CHUNK_SAMPLES {
+                rest.resize(MIN_CHUNK_SAMPLES, 0.0);
+            }
+            for chunk in rest.chunks(MAX_CHUNK_SAMPLES) {
+                self.transport.send_binary(encode_pcm_s16le(chunk))?;
+            }
+        }
+        if !self.terminated {
+            self.transport
+                .send_text(r#"{"type":"Terminate"}"#.to_string())?;
+            let deadline = Instant::now() + FINALIZE_TIMEOUT;
+            while !self.terminated && Instant::now() < deadline {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                match self.transport.recv_timeout(remaining)? {
+                    Some(msg) => self.handle_incoming(msg)?,
+                    None => break,
+                }
+            }
+        }
+        self.transport.close();
+        Ok(self.full_text())
+    }
+
+    pub fn partial(&self) -> Partial {
+        Partial {
+            stable: self.committed.join(" "),
+            tentative: self.tentative.clone(),
+        }
+    }
+
+    fn full_text(&self) -> String {
+        join_transcript(&self.committed, &self.tentative)
+    }
+
+    fn drain_incoming(&mut self) -> Result<(), String> {
+        while let Some(msg) = self.transport.try_recv()? {
+            self.handle_incoming(msg)?;
+            if self.terminated {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    fn handle_incoming(&mut self, msg: WsIncoming) -> Result<(), String> {
+        match msg {
+            WsIncoming::Closed => {
+                self.terminated = true;
+                Ok(())
+            }
+            WsIncoming::Text(raw) => {
+                let Ok(event) = serde_json::from_str::<ServerEvent>(&raw) else {
+                    // Ignore unknown/informational message types rather than breaking the stream.
+                    return Ok(());
+                };
+                match event {
+                    ServerEvent::Begin { .. } | ServerEvent::SpeechStarted {} => Ok(()),
+                    ServerEvent::Turn {
+                        transcript,
+                        end_of_turn,
+                    } => {
+                        let trimmed = transcript.trim();
+                        if end_of_turn {
+                            if !trimmed.is_empty() {
+                                self.committed.push(trimmed.to_owned());
+                            }
+                            self.tentative.clear();
+                        } else {
+                            self.tentative = trimmed.to_owned();
+                        }
+                        Ok(())
+                    }
+                    ServerEvent::Termination { .. } => {
+                        self.terminated = true;
+                        Ok(())
+                    }
+                    ServerEvent::Error { error, message } => {
+                        let detail = error
+                            .or(message)
+                            .unwrap_or_else(|| "AssemblyAI streaming error".to_string());
+                        let sanitized = redact_secrets(&detail, &[&self.secret]);
+                        self.error = Some(sanitized.clone());
+                        Err(sanitized)
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl Drop for AssemblyAiStream {
+    fn drop(&mut self) {
+        if !self.terminated {
+            let _ = self
+                .transport
+                .send_text(r#"{"type":"Terminate"}"#.to_string());
+        }
+        self.transport.close();
+    }
+}
+
+struct NoopTransport;
+
+impl CloudWsTransport for NoopTransport {
+    fn send_binary(&mut self, _data: Vec<u8>) -> Result<(), String> {
+        Ok(())
+    }
+    fn send_text(&mut self, _text: String) -> Result<(), String> {
+        Ok(())
+    }
+    fn try_recv(&mut self) -> Result<Option<WsIncoming>, String> {
+        Ok(None)
+    }
+    fn recv_timeout(&mut self, _timeout: Duration) -> Result<Option<WsIncoming>, String> {
+        Ok(None)
+    }
+    fn close(&mut self) {}
+}
+
+/// Pre-recorded REST batch fallback: uploads 16 kHz WAV audio to `/v2/upload`,
+/// creates a transcript job at `/v2/transcript`, and polls until complete.
+pub fn transcribe_batch(
+    rest_base: &str,
+    api_key: &SecretString,
+    samples: &[f32],
+    language: Option<&str>,
+) -> Result<String, String> {
+    let key = api_key.expose();
+    let wav = encode_wav_16k_mono(samples)?;
+    let upload_url = format!("{}/upload", rest_base.trim_end_matches('/'));
+    let agent = crate::net::agent(&upload_url, |c| {
+        c.timeout_global(Some(Duration::from_secs(30)))
+            .http_status_as_error(false)
+    });
+
+    let mut upload_resp = agent
+        .post(&upload_url)
+        .header("Authorization", key)
+        .header("Content-Type", "application/octet-stream")
+        .send(wav.as_slice())
+        .map_err(|error| {
+            redact_secrets(
+                &format!("AssemblyAI upload failed: {}", crate::net::reason(&error)),
+                &[key],
+            )
+        })?;
+    let status = upload_resp.status().as_u16();
+    let upload_body = upload_resp
+        .body_mut()
+        .read_to_string()
+        .unwrap_or_default();
+    if !(200..300).contains(&status) {
+        return Err(redact_secrets(
+            &format!("AssemblyAI upload returned HTTP {status}: {upload_body}"),
+            &[key],
+        ));
+    }
+
+    #[derive(Deserialize)]
+    struct UploadResponse {
+        upload_url: String,
+    }
+    let uploaded: UploadResponse = serde_json::from_str(&upload_body).map_err(|error| {
+        redact_secrets(
+            &format!("AssemblyAI upload response invalid: {error}"),
+            &[key],
+        )
+    })?;
+
+    let transcript_url = format!("{}/transcript", rest_base.trim_end_matches('/'));
+    let mut payload = serde_json::json!({
+        "audio_url": uploaded.upload_url,
+    });
+    if let Some(lang) = language.filter(|l| !l.is_empty() && *l != "auto") {
+        payload["language_code"] = serde_json::Value::String(lang.to_owned());
+    }
+    let body_bytes = serde_json::to_vec(&payload).map_err(|e| e.to_string())?;
+    let mut create_resp = agent
+        .post(&transcript_url)
+        .header("Authorization", key)
+        .header("Content-Type", "application/json")
+        .send(body_bytes.as_slice())
+        .map_err(|error| {
+            redact_secrets(
+                &format!(
+                    "AssemblyAI transcript request failed: {}",
+                    crate::net::reason(&error)
+                ),
+                &[key],
+            )
+        })?;
+    let create_status = create_resp.status().as_u16();
+    let create_body = create_resp
+        .body_mut()
+        .read_to_string()
+        .unwrap_or_default();
+    if !(200..300).contains(&create_status) {
+        return Err(redact_secrets(
+            &format!("AssemblyAI transcript request returned HTTP {create_status}: {create_body}"),
+            &[key],
+        ));
+    }
+
+    #[derive(Deserialize)]
+    struct TranscriptResponse {
+        id: String,
+        status: String,
+        #[serde(default)]
+        text: Option<String>,
+        #[serde(default)]
+        error: Option<String>,
+    }
+    let mut current: TranscriptResponse =
+        serde_json::from_str(&create_body).map_err(|error| {
+            redact_secrets(
+                &format!("AssemblyAI transcript response invalid: {error}"),
+                &[key],
+            )
+        })?;
+
+    let poll_url = format!("{}/transcript/{}", rest_base.trim_end_matches('/'), current.id);
+    let deadline = Instant::now() + REST_POLL_DEADLINE;
+    while matches!(current.status.as_str(), "queued" | "processing") {
+        if Instant::now() >= deadline {
+            return Err("AssemblyAI transcription timed out".into());
+        }
+        std::thread::sleep(REST_POLL_INTERVAL);
+        let mut poll_resp = agent
+            .get(&poll_url)
+            .header("Authorization", key)
+            .call()
+            .map_err(|error| {
+                redact_secrets(
+                    &format!("AssemblyAI poll failed: {}", crate::net::reason(&error)),
+                    &[key],
+                )
+            })?;
+        let poll_status = poll_resp.status().as_u16();
+        let poll_body = poll_resp.body_mut().read_to_string().unwrap_or_default();
+        if !(200..300).contains(&poll_status) {
+            return Err(redact_secrets(
+                &format!("AssemblyAI poll returned HTTP {poll_status}: {poll_body}"),
+                &[key],
+            ));
+        }
+        current = serde_json::from_str(&poll_body).map_err(|error| {
+            redact_secrets(
+                &format!("AssemblyAI poll response invalid: {error}"),
+                &[key],
+            )
+        })?;
+    }
+
+    match current.status.as_str() {
+        "completed" => Ok(current.text.unwrap_or_default().trim().to_owned()),
+        "error" => Err(redact_secrets(
+            &current
+                .error
+                .unwrap_or_else(|| "AssemblyAI transcription failed".to_string()),
+            &[key],
+        )),
+        other => Err(format!("AssemblyAI returned unexpected status: {other}")),
+    }
+}

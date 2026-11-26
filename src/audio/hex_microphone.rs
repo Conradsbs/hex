@@ -13,7 +13,7 @@ use crate::audio::voice_filter::{
 };
 
 const HEX_MICROPHONE_NAME: &str = "Hex Microphone";
-const HEX_MICROPHONE_UID: &str = "anomaly.hex.microphone";
+pub(crate) const HEX_MICROPHONE_UID: &str = "anomaly.hex.microphone";
 const HEX_MICROPHONE_SINK_NAME: &str = "Hex Microphone (Internal Sink)";
 const HEX_MICROPHONE_SINK_UID: &str = "anomaly.hex.microphone.sink";
 const HEX_MICROPHONE_SAMPLE_RATE: u32 = 48_000;
@@ -177,6 +177,14 @@ impl HexMicRingBuffer {
 
 static CAPTURE_RING: HexMicRingBuffer = HexMicRingBuffer::new();
 static SINK_STREAMING: AtomicBool = AtomicBool::new(false);
+static SILENCED_FOR_MIC_MUTE: AtomicBool = AtomicBool::new(false);
+
+/// Forces Hex Microphone's virtual sink to emit pure silence while Hex is
+/// using it as a fallback system default input during dictation.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn set_silenced_for_mic_mute(silent: bool) {
+    SILENCED_FOR_MIC_MUTE.store(silent, Ordering::Release);
+}
 static SUPERVISOR_STARTED: AtomicBool = AtomicBool::new(false);
 static SERVICE_HOSTED: AtomicBool = AtomicBool::new(false);
 static PENDING_ENGINE_SWAP: AtomicBool = AtomicBool::new(false);
@@ -371,6 +379,10 @@ impl Drop for Dictation {
 /// filters the microphone audio queued in the ring.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 fn render(engine: &mut HexMicEngine, out: &mut [f32]) {
+    if SILENCED_FOR_MIC_MUTE.load(Ordering::Acquire) {
+        out.fill(0.0);
+        return;
+    }
     if PENDING_ENGINE_SWAP.load(Ordering::Acquire)
         && let Ok(mut guard) = pending_engine_lock().try_lock()
     {

@@ -24,7 +24,8 @@ Hex                                      // macOS release
 └── Maintain the app                     // menu bar, login, updates, quit
 ```
 
-[Dictation](dictation.md), [Meetings](meetings.md), and [Recovery](recovery.md)
+[Dictation](dictation.md) (including macOS [mute microphone in other apps](dictation.md#mute-microphone-in-other-apps-macos)
+and [cloud transcription providers](dictation.md#cloud-transcription-providers-assemblyai--xai-grok)), [Meetings](meetings.md), and [Recovery](recovery.md)
 have detailed maps.
 [Accessibility](accessibility.md) maps what screen readers, Voice Control, and
 automation (strobe's benches) read from the window, the HUD, and the capsules.

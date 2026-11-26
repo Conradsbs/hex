@@ -686,6 +686,7 @@ pub(crate) struct Ui {
     #[cfg(all(target_os = "macos", hex_capture))]
     paste_preview: paste_picker::Preview,
     capture: Capture,
+    cloud_keys: general::CloudKeyEditor,
     vocabulary: vocabulary::VocabularyEditor,
     /// The model the service was last seen preparing, and since when.
     preparing: Option<(TranscriptionModelId, Instant)>,
@@ -772,6 +773,10 @@ impl Ui {
             && !crate::linux::paste::wayland_offers("zwp_input_method_manager_v2");
         let mut ui = Self::with(settings, Service::Pending(connect));
         ui.error = error;
+        ui.settings.cloud_stt.assemblyai_has_key =
+            crate::transcription::cloud::has_api_key(crate::transcription::cloud::CloudProvider::AssemblyAi);
+        ui.settings.cloud_stt.xai_grok_has_key =
+            crate::transcription::cloud::has_api_key(crate::transcription::cloud::CloudProvider::XaiGrok);
         #[cfg(target_os = "linux")]
         {
             ui.platform.paste = paste;
@@ -832,6 +837,7 @@ impl Ui {
             #[cfg(all(target_os = "macos", hex_capture))]
             paste_preview: paste_picker::Preview::default(),
             capture: Capture::Idle,
+            cloud_keys: general::CloudKeyEditor::default(),
             vocabulary,
             preparing: None,
             draft_since: None,

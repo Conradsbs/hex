@@ -62,12 +62,14 @@ pub use typing_speed::{
 
 const DEFAULT_RECORDING_DUCK_VOLUME: f32 = 0.2;
 const DEFAULT_DOUBLE_TAP_LOCK: bool = true;
+const DEFAULT_MUTE_OTHER_APPS_MIC: bool = true;
 
 static RECORDING_DUCK_VOLUME: AtomicU32 = AtomicU32::new(DEFAULT_RECORDING_DUCK_VOLUME.to_bits());
 // Until settings load, "While dictating" is its default, not Mute: the
 // hotkey pre-roll depends on it.
 static RECORDING_AUDIO_BEHAVIOR: AtomicU8 =
     AtomicU8::new(RecordingAudioBehavior::DoNothing.encoded());
+static MUTE_OTHER_APPS_MIC: AtomicBool = AtomicBool::new(DEFAULT_MUTE_OTHER_APPS_MIC);
 static DOUBLE_TAP_LOCK: AtomicBool = AtomicBool::new(DEFAULT_DOUBLE_TAP_LOCK);
 static DOUBLE_TAP_ONLY: AtomicBool = AtomicBool::new(false);
 static SHORTCUT_TOGGLE: AtomicBool = AtomicBool::new(false);
@@ -271,6 +273,16 @@ impl RecordingAudioBehavior {
     }
 }
 
+/// Non-secret status flags for cloud speech-to-text providers.
+/// Raw API keys are never stored in `settings.json`; they live in the OS
+/// Keychain (macOS) or an owner-only `0600` file under Hex's support dir.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(default)]
+pub struct CloudSttSettings {
+    pub assemblyai_has_key: bool,
+    pub xai_grok_has_key: bool,
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(default)]
 pub struct AppSettings {
@@ -294,6 +306,9 @@ pub struct AppSettings {
     /// real input, rather than a Bluetooth default.
     pub avoid_bluetooth_microphone: bool,
     pub recording_audio_behavior: RecordingAudioBehavior,
+    /// Mute other apps' microphones while dictating on macOS (hog mode primary,
+    /// silent Hex Microphone default-input swap fallback). Default ON.
+    pub mute_other_apps_mic_while_dictating: bool,
     /// Fraction of the original output volume while ducking.
     pub recording_duck_volume: f32,
     /// With Pause media on macOS, also pause a browser that is audibly playing.
@@ -345,6 +360,8 @@ pub struct AppSettings {
     pub transcription: TranscriptionSelection,
     /// Where the speech model runs (Linux and Windows).
     pub transcription_device: TranscriptionDevice,
+    /// Non-secret cloud STT provider status flags (keys live in Keychain / 0600 file).
+    pub cloud_stt: CloudSttSettings,
     pub transcription_recents: Vec<TranscriptionSelection>,
     pub keyboard_model_switching: KeyboardModelSwitching,
     pub dictation_processing: DictationProcessingSettings,
@@ -484,6 +501,7 @@ impl Default for AppSettings {
             microphone: None,
             avoid_bluetooth_microphone: true,
             recording_audio_behavior: RecordingAudioBehavior::DoNothing,
+            mute_other_apps_mic_while_dictating: DEFAULT_MUTE_OTHER_APPS_MIC,
             recording_duck_volume: DEFAULT_RECORDING_DUCK_VOLUME,
             pause_browser_media: false,
             double_tap_lock: DEFAULT_DOUBLE_TAP_LOCK,
@@ -503,6 +521,7 @@ impl Default for AppSettings {
             show_dock_icon: true,
             transcription: default_transcription(),
             transcription_device: TranscriptionDevice::Auto,
+            cloud_stt: CloudSttSettings::default(),
             transcription_recents: Vec::new(),
             keyboard_model_switching: KeyboardModelSwitching::default(),
             dictation_processing: DictationProcessingSettings::default(),
@@ -564,7 +583,8 @@ impl KeyboardModelChoice {
         }
         let model = crate::transcription::models::validate(&selection)?;
         match model.runtime {
-            crate::transcription::models::ModelRuntime::Gguf(_) => Ok(()),
+            crate::transcription::models::ModelRuntime::Gguf(_)
+            | crate::transcription::models::ModelRuntime::Cloud(_) => Ok(()),
             crate::transcription::models::ModelRuntime::AppleSpeech => {
                 Err(eyre!("{} can't be switched to by input source", model.name))
             }
@@ -836,6 +856,7 @@ impl AppSettings {
         crate::transcription::local_transcriber::set_device(self.transcription_device);
         RECORDING_DUCK_VOLUME.store(self.recording_duck_volume.to_bits(), Ordering::Relaxed);
         RECORDING_AUDIO_BEHAVIOR.store(self.recording_audio_behavior.encoded(), Ordering::Relaxed);
+        MUTE_OTHER_APPS_MIC.store(self.mute_other_apps_mic_while_dictating, Ordering::Relaxed);
         PAUSE_BROWSER_MEDIA.store(self.pause_browser_media, Ordering::Relaxed);
         DOUBLE_TAP_LOCK.store(self.double_tap_lock, Ordering::Relaxed);
         DOUBLE_TAP_ONLY.store(
@@ -1280,6 +1301,11 @@ pub fn recording_duck_volume() -> f32 {
 
 pub fn recording_audio_behavior() -> RecordingAudioBehavior {
     RecordingAudioBehavior::decode(RECORDING_AUDIO_BEHAVIOR.load(Ordering::Relaxed))
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn mute_other_apps_mic_while_dictating() -> bool {
+    MUTE_OTHER_APPS_MIC.load(Ordering::Relaxed)
 }
 
 pub fn pause_browser_media() -> bool {

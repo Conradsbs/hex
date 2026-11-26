@@ -1012,13 +1012,19 @@ fn live_text_note_for(
     if matches!(model, TranscriptionModelId::Custom(_)) {
         return None;
     }
-    if definition(model).streams {
-        return cpu_engine
+    let def = definition(model);
+    if def.streams {
+        return (!def.runtime.is_cloud() && cpu_engine)
             .then(|| tr("Live words need the GPU, and Speech engine is set to CPU").to_owned());
     }
     let streaming: Vec<&str> = MODELS
         .iter()
-        .filter(|model| model.streams && model.available() && model.supports_language(language))
+        .filter(|model| {
+            model.streams
+                && !model.runtime.is_cloud()
+                && model.available()
+                && model.supports_language(language)
+        })
         .map(|model| model.name.as_ref())
         .collect();
     match streaming.as_slice() {

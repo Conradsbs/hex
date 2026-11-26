@@ -17,23 +17,32 @@ use crate::transcription::{pad_gguf_samples, requires_closing_mark, trailing_sil
 /// A word or segment's start and end (ms from the clip's start) and text.
 pub type TimedSpan = (i64, i64, String);
 
-pub struct LocalTranscriber {
+struct GgufLocal {
     session: OfflineGgufSession,
-    selection: TranscriptionSelection,
     options: RunOptions,
-    device_label: String,
-    /// Where it runs, for Settings and `hex status`.
-    backend: crate::transcription::SpeechBackend,
     max_audio_samples: Option<usize>,
     /// The finest timestamps the model gives, for a capture's or a
     /// meeting's word times.
     finest_timestamps: TimestampKind,
     /// The GPU it runs on; `None` on the CPU.
     gpu: Option<transcribe_cpp::Device>,
-    /// The device setting it loaded for.
-    preference: TranscriptionDevice,
     /// A warm run of [`PREWARM_SAMPLES`] once loaded, in milliseconds.
     warm_ms: u128,
+}
+
+enum LocalBackend {
+    Gguf(Box<GgufLocal>),
+    Cloud(crate::transcription::cloud::CloudTranscriber),
+}
+
+pub struct LocalTranscriber {
+    kind: LocalBackend,
+    selection: TranscriptionSelection,
+    device_label: String,
+    /// Where it runs, for Settings and `hex status`.
+    backend: crate::transcription::SpeechBackend,
+    /// The device setting it loaded for.
+    preference: TranscriptionDevice,
     /// It loaded on the CPU because the GPU ran out of memory, as it does
     /// when another copy of a model already fills it (#1170).
     gpu_full: bool,
@@ -376,11 +385,39 @@ impl LocalTranscriber {
         selection: &TranscriptionSelection,
         canceled: &AtomicBool,
     ) -> Result<Self> {
+        let definition = validate(selection)?;
+        if definition.runtime.is_cloud() {
+            check_canceled(canceled)?;
+            let cloud = crate::transcription::cloud::CloudTranscriber::load(selection)?;
+            return Ok(Self::from_cloud(cloud));
+        }
         let loaded = Self::load_where(selection, canceled)?;
         gpu_health::set_auto_on_cpu(
-            loaded.preference == TranscriptionDevice::Auto && loaded.gpu.is_none(),
+            loaded.preference == TranscriptionDevice::Auto && loaded.gpu().is_none(),
         );
         Ok(loaded)
+    }
+
+    pub(crate) fn from_cloud(cloud: crate::transcription::cloud::CloudTranscriber) -> Self {
+        let selection = cloud.selection().clone();
+        let backend = cloud.backend().clone();
+        let device_label = format!("{} (cloud)", cloud.provider().display_name());
+        Self {
+            kind: LocalBackend::Cloud(cloud),
+            selection,
+            device_label,
+            backend,
+            preference: device(),
+            gpu_full: false,
+            out_of_memory: None,
+        }
+    }
+
+    fn gpu(&self) -> Option<&transcribe_cpp::Device> {
+        match &self.kind {
+            LocalBackend::Gguf(gguf) => gguf.gpu.as_ref(),
+            LocalBackend::Cloud(_) => None,
+        }
     }
 
     fn load_where(selection: &TranscriptionSelection, canceled: &AtomicBool) -> Result<Self> {
@@ -417,7 +454,7 @@ impl LocalTranscriber {
         match on_gpu() {
             Ok(loaded) => {
                 if preference == TranscriptionDevice::Gpu
-                    && let Some(gpu) = &loaded.gpu
+                    && let Some(gpu) = loaded.gpu()
                 {
                     gpu_health::forget(gpu);
                 }
@@ -516,26 +553,28 @@ impl LocalTranscriber {
         );
         let session = OfflineGgufSession::new(model)?;
         let mut transcriber = Self {
-            session,
+            kind: LocalBackend::Gguf(Box::new(GgufLocal {
+                session,
+                options,
+                max_audio_samples: crate::transcription::models::max_audio_chunk_samples(
+                    &architecture,
+                    capabilities.max_audio_ms,
+                ),
+                finest_timestamps: match capabilities.max_timestamp_kind {
+                    TimestampKind::Word | TimestampKind::Token => TimestampKind::Word,
+                    kind => kind,
+                },
+                gpu: matches!(
+                    device.device_type,
+                    transcribe_cpp::DeviceType::Gpu | transcribe_cpp::DeviceType::Igpu
+                )
+                .then(|| device.clone()),
+                warm_ms: 0,
+            })),
             selection: selection.clone(),
-            options,
             device_label,
             backend,
-            max_audio_samples: crate::transcription::models::max_audio_chunk_samples(
-                &architecture,
-                capabilities.max_audio_ms,
-            ),
-            finest_timestamps: match capabilities.max_timestamp_kind {
-                TimestampKind::Word | TimestampKind::Token => TimestampKind::Word,
-                kind => kind,
-            },
-            gpu: matches!(
-                device.device_type,
-                transcribe_cpp::DeviceType::Gpu | transcribe_cpp::DeviceType::Igpu
-            )
-            .then(|| device.clone()),
             preference,
-            warm_ms: 0,
             gpu_full: false,
             out_of_memory: None,
         };
@@ -547,15 +586,17 @@ impl LocalTranscriber {
             "prewarmed local transcription model"
         );
         check_canceled(canceled)?;
-        transcriber
-            .session
-            .probe_stream(&transcriber.options, &path);
+        if let LocalBackend::Gguf(gguf) = &mut transcriber.kind {
+            gguf.session.probe_stream(&gguf.options, &path);
+        }
         check_canceled(canceled)?;
         // Warm now, so this times the device rather than its first run's
         // shader compiles.
         let started = Instant::now();
         transcriber.warm_on_silence()?;
-        transcriber.warm_ms = started.elapsed().as_millis();
+        if let LocalBackend::Gguf(gguf) = &mut transcriber.kind {
+            gguf.warm_ms = started.elapsed().as_millis();
+        }
         Ok(transcriber)
     }
 
@@ -565,11 +606,16 @@ impl LocalTranscriber {
     /// that still runs to that cap ran the whole graph on the device, so
     /// that is a warm model, not a failed device.
     fn warm_on_silence(&mut self) -> Result<()> {
-        let run = |this: &mut Self| {
-            this.session
-                .warm(&vec![0.0; PREWARM_SAMPLES], &this.options)
+        if matches!(self.kind, LocalBackend::Cloud(_)) {
+            return Ok(());
+        }
+        let run = |this: &mut Self| match &mut this.kind {
+            LocalBackend::Gguf(gguf) => gguf
+                .session
+                .warm(&vec![0.0; PREWARM_SAMPLES], &gguf.options)
                 .map(drop)
-                .wrap_err("transcription failed")
+                .wrap_err("transcription failed"),
+            LocalBackend::Cloud(_) => Ok(()),
         };
         let result = match run(self) {
             // A GPU that fails mid-run reloads on the CPU, as a transcript
@@ -590,13 +636,38 @@ impl LocalTranscriber {
     }
 
     pub(crate) fn stream_options(&self) -> Option<&transcribe_cpp::StreamOptions> {
-        self.session.stream_options()
+        match &self.kind {
+            LocalBackend::Gguf(gguf) => gguf.session.stream_options(),
+            LocalBackend::Cloud(_) => None,
+        }
+    }
+
+    pub(crate) fn can_stream(&self) -> bool {
+        match &self.kind {
+            LocalBackend::Gguf(gguf) => gguf.session.stream_options().is_some(),
+            LocalBackend::Cloud(_) => true,
+        }
+    }
+
+    pub(crate) fn is_cloud(&self) -> bool {
+        matches!(self.kind, LocalBackend::Cloud(_))
+    }
+
+    pub(crate) fn begin_cloud_stream(
+        &self,
+    ) -> Option<Result<crate::transcription::cloud::CloudStream, String>> {
+        match &self.kind {
+            LocalBackend::Cloud(cloud) => Some(cloud.begin_stream()),
+            LocalBackend::Gguf(_) => None,
+        }
     }
 
     /// Re-probes the live stream when Labs › Faster live text or an env
     /// override changed, so the next capture streams with it.
     pub(crate) fn refresh_stream(&mut self) {
-        self.session.refresh_stream(&self.options);
+        if let LocalBackend::Gguf(gguf) = &mut self.kind {
+            gguf.session.refresh_stream(&gguf.options);
+        }
     }
 
     /// Silence a live stream of this model hears before it finalizes, the
@@ -615,7 +686,10 @@ impl LocalTranscriber {
     /// Whether this model streams with Parakeet's buffered chunk menus, whose
     /// first-word timestamp lags its audio.
     pub(crate) fn streams_buffered_parakeet(&mut self) -> bool {
-        self.session.streams_buffered_parakeet()
+        match &mut self.kind {
+            LocalBackend::Gguf(gguf) => gguf.session.streams_buffered_parakeet(),
+            LocalBackend::Cloud(_) => false,
+        }
     }
 
     /// The model this transcriber was loaded for.
@@ -629,13 +703,28 @@ impl LocalTranscriber {
         cancel: &transcribe_cpp::CancelToken,
         drive: impl FnOnce(&mut transcribe_cpp::Stream<'_>) -> R,
     ) -> transcribe_cpp::Result<R> {
-        self.session
-            .with_stream(&self.options, stream_options, cancel, drive)
+        match &mut self.kind {
+            LocalBackend::Gguf(gguf) => {
+                gguf.session
+                    .with_stream(&gguf.options, stream_options, cancel, drive)
+            }
+            LocalBackend::Cloud(_) => Err(transcribe_cpp::Error::NotImplemented(
+                "cloud provider uses WebSocket streaming".into(),
+            )),
+        }
     }
 
-    /// The selection this model was loaded for, so the transcription engine
-    /// can say which model it holds.
+    /// The selection this model was loaded for when it is a GGUF model (so
+    /// idle parking unloads GGUF weights and skips cloud providers).
     pub(crate) fn gguf_selection(&self) -> Option<&TranscriptionSelection> {
+        match &self.kind {
+            LocalBackend::Gguf(_) => Some(&self.selection),
+            LocalBackend::Cloud(_) => None,
+        }
+    }
+
+    /// The selection this model holds (GGUF or Cloud), for `TranscriptionEngine::holds`.
+    pub(crate) fn held_selection(&self) -> Option<&TranscriptionSelection> {
         Some(&self.selection)
     }
 
@@ -652,16 +741,21 @@ impl LocalTranscriber {
     /// Brings an idle model's weights back before audio arrives, as loading
     /// does; a model that ran recently is already warm.
     pub(crate) fn prewarm(&mut self) -> Result<()> {
-        if self.session.ran_recently() {
-            return Ok(());
+        match &self.kind {
+            LocalBackend::Gguf(gguf) if gguf.session.ran_recently() => Ok(()),
+            LocalBackend::Cloud(_) => Ok(()),
+            LocalBackend::Gguf(_) => self
+                .warm_on_silence()
+                .wrap_err("could not prewarm transcription model"),
         }
-        self.warm_on_silence()
-            .wrap_err("could not prewarm transcription model")
     }
 
     /// Transcribes a complete 16 kHz clip, padded as a dictation's clip is:
     /// the minimum duration, then Unified English's trailing silence.
     pub(crate) fn transcribe_clip(&mut self, mut samples: Vec<f32>) -> Result<String> {
+        if let LocalBackend::Cloud(cloud) = &mut self.kind {
+            return cloud.transcribe(&samples);
+        }
         pad_gguf_samples(&mut samples, Some(self.model_id()));
         self.transcribe(&samples)
     }
@@ -673,19 +767,25 @@ impl LocalTranscriber {
         &mut self,
         mut samples: Vec<f32>,
     ) -> Result<crate::transcription::transcript::Transcript> {
+        if let LocalBackend::Cloud(cloud) = &mut self.kind {
+            return cloud.transcribe_timed(&samples);
+        }
         pad_gguf_samples(&mut samples, Some(self.model_id()));
-        let options = RunOptions {
-            timestamps: self.finest_timestamps,
-            ..self.options.clone()
+        let run = |this: &mut Self| match &mut this.kind {
+            LocalBackend::Gguf(gguf) => {
+                let options = RunOptions {
+                    timestamps: gguf.finest_timestamps,
+                    ..gguf.options.clone()
+                };
+                gguf.session
+                    .transcribe_chunked_timed(&samples, &options, gguf.max_audio_samples)
+            }
+            LocalBackend::Cloud(cloud) => cloud.transcribe_timed(&samples),
         };
-        match self
-            .session
-            .transcribe_chunked_timed(&samples, &options, self.max_audio_samples)
-        {
+        match run(self) {
             Err(error) if self.gpu_failed(&error) => {
                 self.recover_on_cpu(&error)?;
-                self.session
-                    .transcribe_chunked_timed(&samples, &options, self.max_audio_samples)
+                run(self)
             }
             result => result,
         }
@@ -694,7 +794,12 @@ impl LocalTranscriber {
     /// The finest native timings this model gives, as a timed request needs
     /// them. Never the level a caller asked for.
     pub(crate) fn timestamps(&self) -> crate::transcription::transcript::TimestampLevel {
-        crate::transcription::gguf_session::timestamp_level(self.finest_timestamps)
+        match &self.kind {
+            LocalBackend::Gguf(gguf) => {
+                crate::transcription::gguf_session::timestamp_level(gguf.finest_timestamps)
+            }
+            LocalBackend::Cloud(cloud) => cloud.timestamps(),
+        }
     }
 
     pub fn device_label(&self) -> &str {
@@ -747,8 +852,11 @@ impl LocalTranscriber {
     /// Whether this model runs on an integrated GPU slow enough that the
     /// CPU may be faster.
     fn slow_igpu(&self) -> bool {
-        self.warm_ms > SLOW_WARM_MS
-            && self
+        let LocalBackend::Gguf(gguf) = &self.kind else {
+            return false;
+        };
+        gguf.warm_ms > SLOW_WARM_MS
+            && gguf
                 .gpu
                 .as_ref()
                 .is_some_and(|gpu| gpu.device_type == transcribe_cpp::DeviceType::Igpu)
@@ -758,6 +866,10 @@ impl LocalTranscriber {
     /// then the GPU is remembered as slow, so later loads go straight to the
     /// CPU (#484).
     fn or_faster_cpu(self, canceled: &AtomicBool) -> Self {
+        let LocalBackend::Gguf(self_gguf) = &self.kind else {
+            return self;
+        };
+        let self_warm_ms = self_gguf.warm_ms;
         let cpu = match Self::load_on(
             &self.selection,
             Backend::Cpu,
@@ -774,20 +886,24 @@ impl LocalTranscriber {
                 return self;
             }
         };
+        let cpu_warm_ms = match &cpu.kind {
+            LocalBackend::Gguf(gguf) => gguf.warm_ms,
+            LocalBackend::Cloud(_) => return self,
+        };
         tracing::info!(
-            gpu_ms = self.warm_ms,
-            cpu_ms = cpu.warm_ms,
+            gpu_ms = self_warm_ms,
+            cpu_ms = cpu_warm_ms,
             "timed a warm 1.5 s run on the integrated GPU and the CPU"
         );
-        if cpu.warm_ms >= self.warm_ms {
+        if cpu_warm_ms >= self_warm_ms {
             return self;
         }
-        if let Some(gpu) = &self.gpu {
+        if let Some(gpu) = self.gpu() {
             gpu_health::record_slow(
                 gpu,
                 &format!(
                     "a warm 1.5 s run took {} ms on the GPU and {} ms on the CPU",
-                    self.warm_ms, cpu.warm_ms
+                    self_warm_ms, cpu_warm_ms
                 ),
             );
         }
@@ -796,7 +912,7 @@ impl LocalTranscriber {
 
     /// Whether `error` came from the GPU this model runs on failing.
     fn gpu_failed(&self, error: &color_eyre::eyre::Report) -> bool {
-        self.gpu.is_some() && gpu_health::device_error(error)
+        self.gpu().is_some() && gpu_health::device_error(error)
     }
 
     /// Reloads this model on the CPU after its GPU failed mid-run (a hang
@@ -808,7 +924,10 @@ impl LocalTranscriber {
             error = format!("{error:#}"),
             "the GPU failed while transcribing; reloading the model on the CPU"
         );
-        let gpu = self.gpu.take();
+        let gpu = match &mut self.kind {
+            LocalBackend::Gguf(gguf) => gguf.gpu.take(),
+            LocalBackend::Cloud(_) => None,
+        };
         let mut cpu = Self::load_on(
             &self.selection,
             Backend::Cpu,
@@ -835,13 +954,19 @@ impl LocalTranscriber {
         &mut self,
         samples: &[f32],
     ) -> Result<crate::transcription::transcript::Transcript> {
+        if let LocalBackend::Cloud(cloud) = &mut self.kind {
+            return cloud.transcribe_timed(samples);
+        }
+        let LocalBackend::Gguf(gguf) = &mut self.kind else {
+            unreachable!()
+        };
         use crate::transcription::gguf_session::{chunk_ranges, sample_offset_ms};
         use crate::transcription::transcript::TranscriptSegment;
         const CHUNK: usize = 30 * 16_000;
-        let chunk = self.max_audio_samples.map_or(CHUNK, |max| max.min(CHUNK));
+        let chunk = gguf.max_audio_samples.map_or(CHUNK, |max| max.min(CHUNK));
         let options = RunOptions {
-            timestamps: self.finest_timestamps,
-            ..self.options.clone()
+            timestamps: gguf.finest_timestamps,
+            ..gguf.options.clone()
         };
         let span = |offset: i64, t0: i64, t1: i64, text: String| {
             let text = text.trim().to_owned();
@@ -855,7 +980,7 @@ impl LocalTranscriber {
         let mut texts = Vec::new();
         for range in chunk_ranges(samples, chunk) {
             let offset = sample_offset_ms(range.start);
-            let transcript = self
+            let transcript = gguf
                 .session
                 .run(&samples[range], &options)
                 .wrap_err("transcription failed")?;
@@ -881,9 +1006,15 @@ impl LocalTranscriber {
     }
 
     pub fn transcribe(&mut self, samples: &[f32]) -> Result<String> {
-        let run = |this: &mut Self| {
-            this.session
-                .transcribe_chunked(samples, &this.options, this.max_audio_samples)
+        if let LocalBackend::Cloud(cloud) = &mut self.kind {
+            return cloud.transcribe(samples);
+        }
+        let run = |this: &mut Self| match &mut this.kind {
+            LocalBackend::Gguf(gguf) => {
+                gguf.session
+                    .transcribe_chunked(samples, &gguf.options, gguf.max_audio_samples)
+            }
+            LocalBackend::Cloud(cloud) => cloud.transcribe(samples),
         };
         match run(self) {
             Err(error) if self.gpu_failed(&error) => {

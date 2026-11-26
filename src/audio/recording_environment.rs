@@ -91,6 +91,9 @@ enum Held {
     Audio {
         _guard: AudioBehaviorGuard,
     },
+    OtherAppsMic {
+        _guard: crate::audio::other_apps_mic_mute::NativeGuard,
+    },
 }
 
 fn hold_native(effect: Effect, report: Option<Sender<CaptureInstant>>) -> Held {
@@ -104,6 +107,9 @@ fn hold_native(effect: Effect, report: Option<Sender<CaptureInstant>>) -> Held {
         Effect::Mute => audio(RecordingAudioBehavior::Mute),
         Effect::Duck => audio(RecordingAudioBehavior::Duck),
         Effect::Pause => audio(RecordingAudioBehavior::PauseMedia),
+        Effect::MuteOtherAppsMic => Held::OtherAppsMic {
+            _guard: crate::audio::other_apps_mic_mute::start_native(true),
+        },
     }
 }
 
@@ -150,6 +156,7 @@ pub fn wait_until_restored(deadline: Duration) -> bool {
 
 impl RecordingEnvironmentController {
     pub fn start() -> Self {
+        crate::audio::other_apps_mic_mute::restore_on_launch_native();
         Self::restoring(hold_native)
     }
 
@@ -205,7 +212,8 @@ impl RecordingEnvironmentController {
     /// reported when the effect was skipped or changed nothing.
     pub fn begin_reporting(&self, report: Sender<CaptureInstant>) -> RecordingEnvironmentSession {
         self.begin_as(
-            Hold::dictation(app_settings::recording_audio_behavior()),
+            Hold::dictation(app_settings::recording_audio_behavior())
+                .with_mute_other_apps_mic(app_settings::mute_other_apps_mic_while_dictating()),
             Some(report),
         )
     }
@@ -675,6 +683,7 @@ mod tests {
             Hold {
                 dictation: true,
                 audio,
+                mute_other_apps_mic: false,
             },
             None,
         )
