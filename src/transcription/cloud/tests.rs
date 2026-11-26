@@ -12,6 +12,7 @@ use tungstenite::handshake::server::{ErrorResponse, Request, Response};
 use super::secrets::{DirSecretStore, SecretStore, SecretString, set_test_secret_store};
 use super::{CloudEndpoints, CloudProvider, CloudTranscriber, redact_secrets, require_api_key};
 use crate::app_settings::AppSettings;
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 use crate::transcription::engine::{Source, TranscriptionEngine};
 use crate::transcription::models::{TranscriptionModelId, TranscriptionSelection};
 
@@ -629,6 +630,7 @@ fn server_error_event_redacts_secret_in_returned_error() {
     assert!(err.contains("[REDACTED]"), "expected redaction marker: {err}");
 }
 
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 #[test]
 fn transcription_engine_streams_cloud_provider_end_to_end() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
