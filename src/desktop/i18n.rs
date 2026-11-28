@@ -16,6 +16,7 @@ mod annotate_dictation;
 mod calls;
 mod clipboard_phrase;
 mod clock;
+mod cloud_stt;
 mod confirm_cancel;
 mod failures;
 mod french;
@@ -422,6 +423,7 @@ pub(super) fn all_translations() -> impl Iterator<Item = &'static (&'static str,
         .chain(history::TRANSLATIONS)
         .chain(screenshots::TRANSLATIONS)
         .chain(routing::TRANSLATIONS)
+        .chain(cloud_stt::TRANSLATIONS)
 }
 
 #[cfg(test)]
@@ -632,6 +634,7 @@ mod tests {
         include_str!("../rune_ui/fun.rs"),
         include_str!("../rune_ui/general.rs"),
         include_str!("../rune_ui/general/extra_shortcuts.rs"),
+        include_str!("../rune_ui/general/cloud_keys.rs"),
         include_str!("../rune_ui/general/page.rs"),
         include_str!("../rune_ui/find_popover.rs"),
         include_str!("../rune_ui/find_popover/catalog.rs"),
