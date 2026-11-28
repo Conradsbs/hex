@@ -105,6 +105,7 @@ behaviour or poor error surfacing, L = papercut / note.
 | i18n: translate the fork's cloud STT and mic-mute strings | pre-existing: `every_translated_string_has_every_language` failed on the base |
 | review fixes (pass 1) | see Review below |
 | review pass 2 | see Review below |
+| review pass 3 | see Review below |
 
 ### Review
 
@@ -129,6 +130,12 @@ cleanup stays armed when the owner can't be read), 4 (tungstenite traces the
 API key: filtered out of `process.log`), 5 (test-only fn would be dead code on
 macOS), 6 (Settings re-reads key presence on open). Rejected 2 again (same as
 pass-1 #7, reason above).
+
+Pass 3 found 5, all accepted: a hard (RUST_LOG-proof) cap on tungstenite
+records in `process.log`; stand-in default input from any real input when
+both the previous default and the capture mic are gone; an earlier process's
+hog token never blocks muting; key presence expires after 30 s (instead of a
+window-shown hook); quit restore after the staged update swap.
 
 ### Proof
 
