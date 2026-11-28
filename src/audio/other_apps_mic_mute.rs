@@ -392,9 +392,17 @@ fn release_hog<H: MicMuteHal>(hal: &mut H, device_uid: &str, previous_pid: i32) 
 /// default input is no longer Hex Microphone because of Hex.
 fn restore_default_input<H: MicMuteHal>(hal: &mut H, previous_default_uid: &str) -> bool {
     hal.set_virtual_mic_silence(false);
-    if hal.default_input_uid().as_deref() != Some(HEX_MICROPHONE_UID) {
-        tracing::info!("the system default input changed during the dictation; leaving it");
-        return true;
+    match hal.default_input_uid() {
+        Some(uid) if uid == HEX_MICROPHONE_UID => {}
+        Some(_) => {
+            tracing::info!("the system default input changed during the dictation; leaving it");
+            return true;
+        }
+        // An unreadable default proves nothing; keep the token and retry.
+        None => {
+            tracing::warn!("could not read the system default input to restore it");
+            return false;
+        }
     }
     let error = match hal.set_default_input_uid(previous_default_uid) {
         Ok(()) => {
@@ -463,32 +471,23 @@ fn restore_from_token_locked<H: MicMuteHal>(hal: &mut H, token_path: &Path) -> b
 /// Launch-time (and listener-start) recovery: restores what a token
 /// describes unless a guard in this process holds it engaged right now.
 pub(crate) fn recover_stale<H: MicMuteHal>(hal: &mut H, token_path: &Path) -> bool {
+    // Liveness is checked under the same lock a guard engages under, so a
+    // guard can't become live between the check and the restore.
+    let _changes = hal_changes();
     if is_live(token_path) {
         return true;
     }
-    restore_from_token(hal, token_path)
+    restore_from_token_locked(hal, token_path)
 }
 
-/// Undoes a default-input swap right before the process ends, whether or not
-/// its guard got to drop (quitting ends with `_exit` after a deadline). Hog
-/// mode is left to CoreAudio, which releases it when the process exits;
-/// toggling it here could race the guard's own release.
+/// Undoes a default-input swap at the end of an orderly quit, whether or
+/// not its guard got to drop: it runs after the workers were joined (or
+/// gave up on), still inside the quit's drain, so the hard `_exit` watchdog
+/// stays independent of CoreAudio. Hog mode is left to CoreAudio, which
+/// releases it when the process exits. A token it can't act on stays for
+/// the next launch.
 pub(crate) fn restore_before_exit<H: MicMuteHal>(hal: &mut H, token_path: &Path) {
-    // Never wait long on a wedged holder: this runs right before `_exit`,
-    // and restoring the default input twice is harmless.
-    let started = std::time::Instant::now();
-    let _changes = loop {
-        match HAL_CHANGES.try_lock() {
-            Ok(changes) => break Some(changes),
-            Err(std::sync::TryLockError::Poisoned(poisoned)) => break Some(poisoned.into_inner()),
-            Err(std::sync::TryLockError::WouldBlock)
-                if started.elapsed() < std::time::Duration::from_millis(300) =>
-            {
-                std::thread::sleep(std::time::Duration::from_millis(10));
-            }
-            Err(std::sync::TryLockError::WouldBlock) => break None,
-        }
-    };
+    let _changes = hal_changes();
     if let Some(RestoreToken::DefaultInputSwap {
         previous_default_uid,
         ..
@@ -593,7 +592,7 @@ pub(crate) fn restore_on_launch_native() {
     }
 }
 
-/// Called right before the process ends (see [`restore_before_exit`]).
+/// Called at the end of the quit's drain (see [`restore_before_exit`]).
 #[cfg(target_os = "macos")]
 pub(crate) fn restore_before_exit_native() {
     if let Some(path) = default_token_path() {
@@ -1441,5 +1440,29 @@ mod tests {
         );
         drop(guard);
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn an_unreadable_default_input_keeps_the_token() {
+        let token_path = temp_token_path("unreadable");
+        let (hal, state) = MockHal::new(MockState {
+            self_pid: 4242,
+            hardware_uid: Some("RealMic".into()),
+            hog_modes: HashMap::new(),
+            default_input: Some("RealMic".into()),
+            devices: vec!["RealMic".into(), HEX_MICROPHONE_UID.into()],
+            ..Default::default()
+        });
+        let guard = OtherAppsMicGuard::start(hal, Some(token_path.clone()), true);
+        assert!(matches!(
+            guard.engaged(),
+            EngagedStrategy::DefaultInputSwap { .. }
+        ));
+        // CoreAudio can't answer for a moment: that is not proof the user
+        // moved the default elsewhere.
+        state.lock().unwrap().default_input = None;
+        drop(guard);
+        assert!(token_path.exists(), "the only recovery record survives");
+        let _ = fs::remove_dir_all(token_path.parent().unwrap());
     }
 }

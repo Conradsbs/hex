@@ -388,19 +388,6 @@ pub(crate) fn starts_with_words(whole: &[String], head: &[String]) -> bool {
     whole.len() >= head.len() && whole[..head.len()] == *head
 }
 
-/// Whether `whole` ends with every word of `tail`.
-pub(crate) fn ends_with_words(whole: &[String], tail: &[String]) -> bool {
-    whole.len() >= tail.len() && whole[whole.len() - tail.len()..] == *tail
-}
-
-/// Whether the words of `needle` appear contiguously in `haystack`.
-pub(crate) fn contains_words(haystack: &[String], needle: &[String]) -> bool {
-    needle.is_empty()
-        || haystack
-            .windows(needle.len())
-            .any(|window| window == needle)
-}
-
 /// Strips known secret values, `Authorization` header values, and `token=` /
 /// `api_key=` query parameters from error and log text.
 pub fn redact_secrets(input: &str, secrets: &[&str]) -> String {

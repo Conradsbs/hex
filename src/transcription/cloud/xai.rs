@@ -18,8 +18,8 @@ use serde::Deserialize;
 use super::secrets::SecretString;
 use super::ws::{CloudWsTransport, TungsteniteTransport, WsIncoming};
 use super::{
-    contains_words, encode_pcm_s16le, encode_wav_16k_mono, ends_with_words, join_transcript,
-    normalized_words, redact_secrets, starts_with_words,
+    encode_pcm_s16le, encode_wav_16k_mono, join_transcript, normalized_words, redact_secrets,
+    starts_with_words,
 };
 use crate::transcription::engine::Partial;
 
@@ -56,6 +56,10 @@ struct ServerEvent {
     is_final: Option<bool>,
     #[serde(default)]
     speech_final: Option<bool>,
+    /// Where the event's text starts in the session's audio, in seconds.
+    /// A chunk final at the same start restates that chunk.
+    #[serde(default)]
+    start: Option<f64>,
     #[serde(default)]
     error: Option<serde_json::Value>,
     #[serde(default)]
@@ -88,6 +92,19 @@ impl ServerEvent {
     }
 }
 
+/// One locked chunk of the open utterance.
+struct Chunk {
+    start: Option<f64>,
+    text: String,
+}
+
+/// Starts this close are the same point in the audio.
+const SAME_START_SECONDS: f64 = 0.05;
+
+fn same_start(a: Option<f64>, b: Option<f64>) -> bool {
+    matches!((a, b), (Some(a), Some(b)) if (a - b).abs() < SAME_START_SECONDS)
+}
+
 pub struct XaiGrokStream {
     transport: Box<dyn CloudWsTransport>,
     secret: String,
@@ -98,7 +115,7 @@ pub struct XaiGrokStream {
     utterances: Vec<String>,
     /// The open utterance's chunk finals: locked text not yet restated by a
     /// `speech_final`.
-    chunks: Vec<String>,
+    chunks: Vec<Chunk>,
     tentative: String,
     final_done_text: Option<String>,
     /// `transcript.done` arrived: the server flushed everything it heard.
@@ -116,9 +133,8 @@ impl XaiGrokStream {
         &mut self,
         op: impl FnOnce(&mut dyn CloudWsTransport) -> Result<T, String>,
     ) -> Result<T, String> {
-        op(self.transport.as_mut()).map_err(|error| {
+        op(self.transport.as_mut()).inspect_err(|error| {
             self.error.get_or_insert_with(|| error.clone());
-            error
         })
     }
 
@@ -197,8 +213,8 @@ impl XaiGrokStream {
     /// Ends the session and returns its text. Any doubt that the text is
     /// complete is an error, so the caller transcribes the whole clip through
     /// the batch endpoint instead of pasting a truncated dictation: a socket
-    /// that closed early, or no `transcript.done` while an utterance was still
-    /// open.
+    /// that closed early, or no `transcript.done` (only it says the server
+    /// processed all the audio sent before `audio.done`).
     pub fn finalize(&mut self) -> Result<String, String> {
         if let Some(error) = &self.error {
             return Err(error.clone());
@@ -226,9 +242,9 @@ impl XaiGrokStream {
         if let Some(error) = &self.error {
             return Err(error.clone());
         }
-        if !self.confirmed && !(self.chunks.is_empty() && self.tentative.is_empty()) {
+        if !self.confirmed {
             return Err(
-                "xAI Grok STT did not confirm the end of the session; the last utterance may be incomplete"
+                "xAI Grok STT did not confirm the end of the session; the transcript may be incomplete"
                     .into(),
             );
         }
@@ -237,48 +253,61 @@ impl XaiGrokStream {
 
     pub fn partial(&self) -> Partial {
         let mut stable = self.utterances.clone();
-        stable.extend(self.chunks.iter().cloned());
+        stable.extend(self.chunk_texts());
         Partial {
             stable: join_transcript(&stable, ""),
             tentative: self.tentative.clone(),
         }
     }
 
+    fn chunk_texts(&self) -> Vec<String> {
+        self.chunks.iter().map(|chunk| chunk.text.clone()).collect()
+    }
+
     /// Adds one chunk final to the open utterance. Chunk finals normally
-    /// each lock the next few seconds, but one that restates the chunks so
-    /// far (cumulative) replaces them, and a repeat of the newest is dropped,
-    /// so no shape of the stream pastes words twice.
-    fn add_chunk_final(&mut self, text: &str) {
+    /// each lock the next few seconds. One that starts where the first chunk
+    /// started and restates every chunk so far (cumulative) replaces them;
+    /// one that starts where the newest chunk started restates that chunk.
+    /// Chunks at new starts are new speech, even when the words repeat ("no.
+    /// no."). Without start times, only a cumulative restatement replaces.
+    fn add_chunk_final(&mut self, text: &str, start: Option<f64>) {
         let text = text.trim();
         if text.is_empty() {
             return;
         }
         let new = normalized_words(text);
-        let open = normalized_words(&self.chunks.join(" "));
-        if !open.is_empty() && starts_with_words(&new, &open) {
-            self.chunks = vec![text.to_owned()];
-        } else if !new.is_empty() && ends_with_words(&open, &new) {
-            // Already have it.
+        let open = normalized_words(&self.chunk_texts().join(" "));
+        let first = self.chunks.first().map(|chunk| chunk.start);
+        let last = self.chunks.last().map(|chunk| chunk.start);
+        let cumulative = !open.is_empty()
+            && starts_with_words(&new, &open)
+            && (start.is_none() || first.is_some_and(|first| same_start(start, first)));
+        let chunk = Chunk {
+            start,
+            text: text.to_owned(),
+        };
+        if cumulative {
+            self.chunks = vec![chunk];
+        } else if last.is_some_and(|last| same_start(start, last)) {
+            if let Some(newest) = self.chunks.last_mut() {
+                *newest = chunk;
+            }
         } else {
-            self.chunks.push(text.to_owned());
+            self.chunks.push(chunk);
         }
         self.tentative.clear();
     }
 
-    /// Closes the open utterance with the server's stitched `speech_final`
-    /// text, which restates every chunk final of this utterance. Earlier
-    /// utterances stay in place. Should the stitched text somehow not cover
-    /// the chunks, the chunks are kept, so nothing heard is lost.
+    /// Closes the open utterance. The server's `speech_final` text is the
+    /// complete stitched utterance (it may be formatted differently from the
+    /// chunks), so it replaces them; one without text keeps the chunks.
+    /// Earlier utterances stay in place.
     fn commit_speech_final(&mut self, stitched: &str) {
         let stitched = stitched.trim();
-        let open = normalized_words(&self.chunks.join(" "));
-        let words = normalized_words(stitched);
-        let utterance = if open.is_empty() || contains_words(&words, &open) {
-            stitched.to_owned()
-        } else if words.is_empty() || contains_words(&open, &words) {
-            self.chunks.join(" ")
+        let utterance = if stitched.is_empty() {
+            self.chunk_texts().join(" ")
         } else {
-            join_transcript(&self.chunks, stitched)
+            stitched.to_owned()
         };
         if !utterance.trim().is_empty() {
             self.utterances.push(utterance);
@@ -291,44 +320,21 @@ impl XaiGrokStream {
     /// finals, and its unlocked tail.
     fn heard_text(&self) -> String {
         let mut parts = self.utterances.clone();
-        parts.extend(self.chunks.iter().cloned());
+        parts.extend(self.chunk_texts());
         join_transcript(&parts, &self.tentative)
     }
 
-    /// The session's text. `transcript.done` is the server's own final
-    /// transcript and normally wins: it covers the session and may be
-    /// formatted ("one hundred dollars" → "$100"), so its words need not match
-    /// the streamed ones. It never wins when it plainly lacks the start of
-    /// what was streamed across several utterances: a done event restating
-    /// only the last utterance must not drop the earlier ones.
+    /// The session's text: `transcript.done` is the server's documented full
+    /// final transcript, so a non-empty one wins (it may be formatted
+    /// differently from what streamed); otherwise everything heard.
     fn assembled_text(&self) -> String {
-        let heard = self.heard_text();
-        let Some(done) = self
+        match self
             .final_done_text
             .as_deref()
             .filter(|text| !text.is_empty())
-        else {
-            return heard;
-        };
-        let done_words = normalized_words(done);
-        let heard_words = normalized_words(&heard);
-        let open = usize::from(!self.chunks.is_empty() || !self.tentative.is_empty());
-        let single_utterance = self.utterances.len() + open <= 1;
-        let covers_start = done_words.first() == heard_words.first()
-            && done_words.len() * 10 >= heard_words.len() * 6;
-        if heard_words.is_empty()
-            || single_utterance
-            || contains_words(&done_words, &heard_words)
-            || covers_start
         {
-            done.to_owned()
-        } else {
-            tracing::warn!(
-                done_words = done_words.len(),
-                heard_words = heard_words.len(),
-                "xAI Grok STT's final transcript misses the start of the streamed text; keeping the streamed text"
-            );
-            heard
+            Some(done) => done.to_owned(),
+            None => self.heard_text(),
         }
     }
 
@@ -375,7 +381,7 @@ impl XaiGrokStream {
                             // pasted every dictation twice.
                             self.commit_speech_final(text);
                         } else if is_final {
-                            self.add_chunk_final(text);
+                            self.add_chunk_final(text, event.start);
                         } else {
                             self.tentative = text.to_owned();
                         }

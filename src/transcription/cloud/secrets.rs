@@ -13,7 +13,8 @@ use std::fmt;
 use std::fs;
 #[cfg(test)]
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
 use super::CloudProvider;
 
@@ -314,7 +315,13 @@ pub fn set_test_secret_store(store: Option<std::sync::Arc<dyn SecretStore>>) {
 /// the app's signature changes), so presence is read once and then kept in
 /// step by Hex's own saves and deletes. Reading the key itself (each
 /// dictation) still goes to the store and refreshes this.
-struct PresenceCache([AtomicU8; 2]);
+struct PresenceCache {
+    slots: [AtomicU8; 2],
+    /// Bumped by every save or delete. A read that started before a write
+    /// finished must not publish what it saw over the write's result.
+    writes: AtomicU64,
+    publish: Mutex<()>,
+}
 
 const UNKNOWN: u8 = 0;
 const ABSENT: u8 = 1;
@@ -322,14 +329,27 @@ const PRESENT: u8 = 2;
 
 impl PresenceCache {
     const fn new() -> Self {
-        Self([AtomicU8::new(UNKNOWN), AtomicU8::new(UNKNOWN)])
+        Self {
+            slots: [AtomicU8::new(UNKNOWN), AtomicU8::new(UNKNOWN)],
+            writes: AtomicU64::new(0),
+            publish: Mutex::new(()),
+        }
     }
 
     fn slot(&self, provider: CloudProvider) -> &AtomicU8 {
-        &self.0[match provider {
+        &self.slots[match provider {
             CloudProvider::AssemblyAi => 0,
             CloudProvider::XaiGrok => 1,
         }]
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.publish.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The write count a read should be stamped with before it starts.
+    fn generation(&self) -> u64 {
+        self.writes.load(Ordering::Acquire)
     }
 
     fn remember(&self, provider: CloudProvider, present: bool) {
@@ -337,8 +357,13 @@ impl PresenceCache {
             .store(if present { PRESENT } else { ABSENT }, Ordering::Release);
     }
 
-    fn forget(&self, provider: CloudProvider) {
-        self.slot(provider).store(UNKNOWN, Ordering::Release);
+    /// Publishes what a read stamped `generation` saw, unless a write
+    /// finished since it started.
+    fn publish_read(&self, provider: CloudProvider, generation: u64, present: bool) {
+        let _publish = self.lock();
+        if self.generation() == generation {
+            self.remember(provider, present);
+        }
     }
 
     /// Presence from the cache, reading the store only the first time. A
@@ -351,31 +376,39 @@ impl PresenceCache {
         match self.slot(provider).load(Ordering::Acquire) {
             PRESENT => true,
             ABSENT => false,
-            _ => match read() {
-                Ok(secret) => {
-                    let present = secret.is_some_and(|secret| !secret.is_empty());
-                    self.remember(provider, present);
-                    present
+            _ => {
+                let generation = self.generation();
+                match read() {
+                    Ok(secret) => {
+                        let present = secret.is_some_and(|secret| !secret.is_empty());
+                        self.publish_read(provider, generation, present);
+                        present
+                    }
+                    Err(_) => false,
                 }
-                Err(_) => false,
-            },
+            }
         }
     }
 
-    fn observe(&self, provider: CloudProvider, read: &Result<Option<SecretString>, String>) {
+    fn observe(
+        &self,
+        provider: CloudProvider,
+        generation: u64,
+        read: &Result<Option<SecretString>, String>,
+    ) {
         if let Ok(secret) = read {
-            self.remember(
-                provider,
-                secret.as_ref().is_some_and(|secret| !secret.is_empty()),
-            );
+            let present = secret.as_ref().is_some_and(|secret| !secret.is_empty());
+            self.publish_read(provider, generation, present);
         }
     }
 
     fn after_write(&self, provider: CloudProvider, present: bool, result: &Result<(), String>) {
+        let _publish = self.lock();
+        self.writes.fetch_add(1, Ordering::AcqRel);
         match result {
             Ok(()) => self.remember(provider, present),
             // The store may or may not have changed; ask it next time.
-            Err(_) => self.forget(provider),
+            Err(_) => self.slot(provider).store(UNKNOWN, Ordering::Release),
         }
     }
 }
@@ -387,8 +420,9 @@ pub fn get_api_key(provider: CloudProvider) -> Result<Option<SecretString>, Stri
     if let Some(store) = TEST_STORE.with(|cell| cell.borrow().clone()) {
         return store.get(provider);
     }
+    let generation = PRESENCE.generation();
     let read = OsSecretStore.get(provider);
-    PRESENCE.observe(provider, &read);
+    PRESENCE.observe(provider, generation, &read);
     read
 }
 
@@ -476,7 +510,20 @@ mod presence_tests {
         let cache = PresenceCache::new();
         cache.remember(CloudProvider::XaiGrok, true);
         // Removed outside Hex; the next dictation's read notices.
-        cache.observe(CloudProvider::XaiGrok, &Ok(None));
+        cache.observe(CloudProvider::XaiGrok, cache.generation(), &Ok(None));
         assert!(!cache.present(CloudProvider::XaiGrok, || unreachable!("cached")));
+    }
+
+    #[test]
+    fn a_read_that_started_before_a_save_cannot_undo_it() {
+        let cache = PresenceCache::new();
+        // The engine starts reading: no key yet.
+        let generation = cache.generation();
+        let stale = Ok(None);
+        // Settings saves a key meanwhile.
+        cache.after_write(CloudProvider::AssemblyAi, true, &Ok(()));
+        // The engine's read finishes late.
+        cache.observe(CloudProvider::AssemblyAi, generation, &stale);
+        assert!(cache.present(CloudProvider::AssemblyAi, || unreachable!("cached")));
     }
 }

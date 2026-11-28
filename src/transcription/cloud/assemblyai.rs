@@ -98,9 +98,8 @@ impl AssemblyAiStream {
         &mut self,
         op: impl FnOnce(&mut dyn CloudWsTransport) -> Result<T, String>,
     ) -> Result<T, String> {
-        op(self.transport.as_mut()).map_err(|error| {
+        op(self.transport.as_mut()).inspect_err(|error| {
             self.error.get_or_insert_with(|| error.clone());
-            error
         })
     }
 
@@ -161,8 +160,8 @@ impl AssemblyAiStream {
     /// Ends the session and returns its text. Any doubt that the text is
     /// complete is an error, so the caller transcribes the whole clip through
     /// the batch endpoint instead of pasting a truncated dictation: a socket
-    /// that closed early, or a session that never confirmed its end while a
-    /// turn was still open.
+    /// that closed early, or a session that never sent `Termination` (only it
+    /// says the server processed all the audio sent before `Terminate`).
     pub fn finalize(&mut self) -> Result<String, String> {
         if let Some(error) = &self.error {
             return Err(error.clone());
@@ -200,9 +199,9 @@ impl AssemblyAiStream {
         if let Some(error) = &self.error {
             return Err(error.clone());
         }
-        if !confirmed && !self.tentative.is_empty() {
+        if !confirmed {
             return Err(
-                "AssemblyAI did not confirm the end of the session; the last turn may be incomplete"
+                "AssemblyAI did not confirm the end of the session; the transcript may be incomplete"
                     .into(),
             );
         }

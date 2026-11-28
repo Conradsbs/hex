@@ -126,7 +126,7 @@ fn xai_segment_chunk_finals_are_replaced_by_the_stitched_utterance() {
                 0.0,
             ),
         ],
-        vec![closed(None)],
+        vec![text(r#"{"type":"transcript.done","duration":9.4}"#)],
     );
     assert_eq!(
         result.unwrap(),
@@ -191,7 +191,7 @@ fn xai_successive_utterances_are_kept_once_each() {
             xai_partial("This is beautiful.", true, false, 3.1),
             xai_partial("This is beautiful.", true, true, 3.1),
         ],
-        vec![closed(None)],
+        vec![text(r#"{"type":"transcript.done","duration":9.4}"#)],
     );
     assert_eq!(
         stream.partial().stable,
@@ -229,21 +229,6 @@ fn xai_done_superset_wins_over_streamed_text() {
         vec![xai_done("Hello world.")],
     );
     assert_eq!(result.unwrap(), "Hello world.");
-}
-
-#[test]
-fn xai_done_restating_only_the_last_utterance_keeps_the_earlier_ones() {
-    let (_, result) = xai_session(
-        vec![
-            xai_partial("First we open the settings window.", true, true, 0.0),
-            xai_partial("Then we pick the cloud model and save it.", true, true, 4.0),
-        ],
-        vec![xai_done("Then we pick the cloud model and save it.")],
-    );
-    assert_eq!(
-        result.unwrap(),
-        "First we open the settings window. Then we pick the cloud model and save it."
-    );
 }
 
 #[test]
@@ -303,12 +288,58 @@ fn xai_missing_done_with_an_open_utterance_fails() {
 }
 
 #[test]
-fn xai_missing_done_after_every_utterance_closed_is_complete() {
+fn xai_missing_done_fails_even_when_every_utterance_closed() {
+    // Speech right before the release may not have produced any event yet;
+    // only transcript.done says the server processed all of it.
     let (_, result) = xai_session(
         vec![xai_partial("All finished here.", true, true, 0.0)],
         vec![closed(None)],
     );
-    assert_eq!(result.unwrap(), "All finished here.");
+    let error = result.expect_err("no transcript.done, no success");
+    assert!(error.contains("did not confirm"), "{error}");
+}
+
+#[test]
+fn xai_a_phrase_repeated_later_is_kept_twice() {
+    let (_, result) = xai_session(
+        vec![
+            xai_partial("No.", true, false, 0.0),
+            xai_partial("No.", true, false, 2.0),
+        ],
+        vec![text(r#"{"type":"transcript.done","duration":3.0}"#)],
+    );
+    assert_eq!(result.unwrap(), "No. No.");
+}
+
+#[test]
+fn xai_a_restated_chunk_at_the_same_start_replaces_it() {
+    let (_, result) = xai_session(
+        vec![
+            xai_partial("Send it to Dana", true, false, 0.0),
+            xai_partial("Send it to Dana.", true, false, 0.0),
+        ],
+        vec![text(r#"{"type":"transcript.done","duration":3.0}"#)],
+    );
+    assert_eq!(result.unwrap(), "Send it to Dana.");
+}
+
+#[test]
+fn xai_formatted_speech_final_replaces_its_chunks() {
+    let mut stream = XaiGrokStream::from_transport(
+        scripted(
+            vec![
+                text(CREATED),
+                xai_partial("the total is one hundred dollars", true, false, 0.0),
+                xai_partial("The total is $100.", true, true, 0.0),
+            ],
+            vec![xai_done("The total is $100.")],
+        ),
+        "xai-secret".into(),
+    )
+    .unwrap();
+    stream.feed(&[]).unwrap();
+    assert_eq!(stream.partial().stable, "The total is $100.");
+    assert_eq!(stream.finalize().unwrap(), "The total is $100.");
 }
 
 #[test]
@@ -494,10 +525,13 @@ fn assemblyai_missing_termination_with_an_open_turn_fails() {
 }
 
 #[test]
-fn assemblyai_missing_termination_after_every_turn_ended_is_complete() {
+fn assemblyai_missing_termination_fails_even_when_every_turn_ended() {
+    // Speech right before the release may not have produced any turn yet;
+    // only Termination says the server processed all of it.
     let (_, result) =
         assemblyai_session(vec![turn(0, "All said.", true, true)], vec![closed(None)]);
-    assert_eq!(result.unwrap(), "All said.");
+    let error = result.expect_err("no Termination, no success");
+    assert!(error.contains("did not confirm"), "{error}");
 }
 
 #[test]

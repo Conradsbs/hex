@@ -149,11 +149,6 @@ fn finish_within(drain: &Drain, deadline: Duration, code: i32) -> ! {
 }
 
 fn end_process(code: i32) -> ! {
-    // A dictation's default-input swap that its guard didn't get to undo
-    // (a wedged worker hit the deadline) would otherwise leave every other
-    // app on the silent Hex Microphone after Hex quits.
-    #[cfg(target_os = "macos")]
-    crate::audio::other_apps_mic_mute::restore_before_exit_native();
     let _ = std::io::stdout().flush();
     let _ = std::io::stderr().flush();
     // SAFETY: `_exit` ends the process immediately; nothing runs after it.

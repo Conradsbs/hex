@@ -607,6 +607,11 @@ pub fn run(shutdown: &'static AtomicBool, listener: ListenerConfig, hidden: bool
             }
         }
         crate::audio::recording_environment::wait_until_restored(Duration::from_secs(2));
+        // A dictation's default-input swap whose guard didn't get to drop
+        // (a worker that never joined) would otherwise leave every other app
+        // on the silent Hex Microphone after Hex quits. Still inside the
+        // drain, so the exit deadline bounds it.
+        crate::audio::other_apps_mic_mute::restore_before_exit_native();
         if let Err(error) = drained_event_log.flush_within(Duration::from_millis(500)) {
             tracing::warn!(%error, "could not flush the event log before quitting");
         }

@@ -11,6 +11,7 @@
 
 use std::io::ErrorKind;
 use std::net::{Shutdown, TcpStream, ToSocketAddrs};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -238,6 +239,39 @@ impl CloudWsTransport for TungsteniteTransport {
     }
 }
 
+/// Connect helpers still running (most only briefly; one blocked on a
+/// stalled resolver until the OS gives up).
+static PENDING_CONNECTS: AtomicUsize = AtomicUsize::new(0);
+const MAX_PENDING_CONNECTS: usize = 3;
+
+struct PendingConnect;
+
+impl PendingConnect {
+    fn claim() -> Option<Self> {
+        let mut pending = PENDING_CONNECTS.load(Ordering::Acquire);
+        loop {
+            if pending >= MAX_PENDING_CONNECTS {
+                return None;
+            }
+            match PENDING_CONNECTS.compare_exchange_weak(
+                pending,
+                pending + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Some(Self),
+                Err(now) => pending = now,
+            }
+        }
+    }
+}
+
+impl Drop for PendingConnect {
+    fn drop(&mut self) {
+        PENDING_CONNECTS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 /// Connects `request` within `timeout`. DNS, the TCP connect, and the TLS
 /// and HTTP upgrade run on a helper thread on blocking sockets with no
 /// timeouts, because tungstenite panics if a read times out mid-handshake.
@@ -267,9 +301,15 @@ fn open_bounded(
     let abandon: Arc<Mutex<Option<Option<TcpStream>>>> = Arc::new(Mutex::new(Some(None)));
     let helper_abandon = Arc::clone(&abandon);
     let (reply, outcome) = mpsc::channel();
+    // A stalled resolver can't be interrupted, so its helper outlives the
+    // caller's deadline. Each dictation starts one; cap how many can pile up.
+    let Some(pending) = PendingConnect::claim() else {
+        return Err("earlier connects are still waiting on the network".into());
+    };
     let spawned = std::thread::Builder::new()
         .name("hex-cloud-ws-connect".into())
         .spawn(move || {
+            let _pending = pending;
             let result = (|| -> Result<Socket, String> {
                 let addrs: Vec<_> = (host.as_str(), port)
                     .to_socket_addrs()
@@ -292,9 +332,14 @@ fn open_bounded(
                 }
                 let tcp = tcp.ok_or(last)?;
                 {
+                    // Without a clone the caller could not stop a stalled
+                    // handshake, so that is a failed connect.
+                    let clone = tcp
+                        .try_clone()
+                        .map_err(|error| format!("could not prepare the socket: {error}"))?;
                     let mut slot = helper_abandon.lock().unwrap_or_else(|e| e.into_inner());
                     match slot.as_mut() {
-                        Some(parked) => *parked = tcp.try_clone().ok(),
+                        Some(parked) => *parked = Some(clone),
                         None => return Err("connect abandoned".into()),
                     }
                 }
