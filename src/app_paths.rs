@@ -179,11 +179,15 @@ fn process_log_filter(
 }
 
 /// Whether a record may reach `process.log`, whatever `RUST_LOG` asks for:
-/// tungstenite's debug and trace records carry the cloud API key (the whole
-/// upgrade request with its `Authorization` header) and the raw audio and
-/// transcript frames, and `process.log` is kept.
+/// tungstenite's and ureq's (`ureq`, `ureq_proto`) debug and trace records
+/// carry request headers, the cloud API key's `Authorization` included, and
+/// the raw audio and transcript payloads, and `process.log` is kept.
 fn keeps_secrets_out(metadata: &tracing::Metadata<'_>) -> bool {
-    !metadata.target().starts_with("tungstenite") || *metadata.level() <= tracing::Level::INFO
+    let target = metadata.target();
+    let carries_wire_data = ["tungstenite", "ureq"]
+        .iter()
+        .any(|crate_name| target.starts_with(crate_name));
+    !carries_wire_data || *metadata.level() <= tracing::Level::INFO
 }
 
 /// Records every panic in `process.log` before the installed report runs.
@@ -411,7 +415,7 @@ mod tests {
                 .with_writer(move || writer.clone())
                 .with_filter(super::process_log_filter(Some(
                     tracing_subscriber::EnvFilter::new(
-                        "trace,tungstenite::handshake::client=trace,tungstenite::protocol=trace",
+                        "trace,tungstenite::handshake::client=trace,tungstenite::protocol=trace,ureq_proto=trace",
                     ),
                 )))
                 .with_filter(tracing_subscriber::filter::filter_fn(
@@ -420,6 +424,10 @@ mod tests {
         );
         tracing::subscriber::with_default(subscriber, || {
             tracing::trace!(target: "tungstenite::protocol", "Received frame: sk-sentinel-audio");
+            tracing::trace!(
+                target: "ureq_proto::client",
+                "authorization: Bearer sk-sentinel-rest"
+            );
             tracing::trace!(
                 target: "tungstenite::handshake::client",
                 "Request: \"GET /v1/stt HTTP/1.1\\r\\nauthorization: Bearer sk-sentinel-key\""
@@ -430,6 +438,7 @@ mod tests {
         let log = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
         assert!(!log.contains("sk-sentinel-key"), "{log}");
         assert!(!log.contains("sk-sentinel-audio"), "{log}");
+        assert!(!log.contains("sk-sentinel-rest"), "{log}");
         assert!(log.contains("still traced"), "{log}");
     }
 }

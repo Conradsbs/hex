@@ -176,6 +176,9 @@ pub(crate) struct OtherAppsMicGuard<H: MicMuteHal> {
     hal: H,
     token_path: Option<PathBuf>,
     engaged: EngagedStrategy,
+    /// The default-input swap was accepted but never read back: it may still
+    /// land after a restore that saw the old default.
+    swap_unconfirmed: bool,
 }
 
 impl<H: MicMuteHal> OtherAppsMicGuard<H> {
@@ -186,6 +189,7 @@ impl<H: MicMuteHal> OtherAppsMicGuard<H> {
             hal,
             token_path,
             engaged: EngagedStrategy::None,
+            swap_unconfirmed: false,
         };
         if !enabled {
             return idle(hal, token_path);
@@ -261,6 +265,7 @@ impl<H: MicMuteHal> OtherAppsMicGuard<H> {
                                 device_uid: hardware_uid,
                                 previous_pid: prev_pid,
                             },
+                            swap_unconfirmed: false,
                         };
                     }
                     Ok(()) => {
@@ -335,6 +340,7 @@ impl<H: MicMuteHal> OtherAppsMicGuard<H> {
                         engaged: EngagedStrategy::DefaultInputSwap {
                             previous_default_uid: prev_default,
                         },
+                        swap_unconfirmed: !confirmed,
                     };
                 }
                 Err(error) => {
@@ -380,7 +386,13 @@ impl<H: MicMuteHal> OtherAppsMicGuard<H> {
             }
             EngagedStrategy::DefaultInputSwap {
                 previous_default_uid,
-            } => restore_default_input(&mut self.hal, &previous_default_uid),
+            } => {
+                let swapped = self.hal.default_input_uid().as_deref() == Some(HEX_MICROPHONE_UID);
+                let restored = restore_default_input(&mut self.hal, &previous_default_uid);
+                // A swap never seen to land may land after this: keep the
+                // token so the next check (dictation, quit, launch) undoes it.
+                restored && (swapped || !self.swap_unconfirmed)
+            }
             EngagedStrategy::None => true,
         };
         if restored {
@@ -922,6 +934,10 @@ mod tests {
         fail_hog_set: bool,
         fail_hog_release: bool,
         fail_default_set: bool,
+        /// Default-input writes are accepted but land only when the test
+        /// calls `land_default_switch`.
+        delay_default_set: bool,
+        pending_default: Option<String>,
         calls: Vec<String>,
     }
 
@@ -1001,7 +1017,11 @@ mod tests {
             if !st.devices.iter().any(|device| device == device_uid) {
                 return Err(format!("audio device not found: {device_uid}"));
             }
-            st.default_input = Some(device_uid.to_owned());
+            if st.delay_default_set {
+                st.pending_default = Some(device_uid.to_owned());
+            } else {
+                st.default_input = Some(device_uid.to_owned());
+            }
             Ok(())
         }
 
@@ -1719,6 +1739,46 @@ mod tests {
         }
         let mut launch = hal;
         assert!(recover_stale(&mut launch, &token_path));
+        assert!(!token_path.exists());
+        let _ = fs::remove_dir_all(token_path.parent().unwrap());
+    }
+
+    #[test]
+    fn a_swap_that_lands_after_the_restore_is_still_undone() {
+        let token_path = temp_token_path("late-swap");
+        let (hal, state) = MockHal::new(MockState {
+            self_pid: 4242,
+            hardware_uid: Some("RealMic".into()),
+            hog_modes: HashMap::new(),
+            default_input: Some("RealMic".into()),
+            devices: vec!["RealMic".into(), HEX_MICROPHONE_UID.into()],
+            delay_default_set: true,
+            ..Default::default()
+        });
+        let guard = OtherAppsMicGuard::start(hal.clone(), Some(token_path.clone()), true);
+        assert!(matches!(
+            guard.engaged(),
+            EngagedStrategy::DefaultInputSwap { .. }
+        ));
+        // A short dictation ends before the switch lands.
+        drop(guard);
+        assert!(token_path.exists(), "an unconfirmed swap keeps its token");
+        {
+            let mut st = state.lock().unwrap();
+            st.delay_default_set = false;
+            st.default_input = st.pending_default.take();
+        }
+        assert_eq!(
+            state.lock().unwrap().default_input.as_deref(),
+            Some(HEX_MICROPHONE_UID)
+        );
+        // The next check (dictation, quit, launch) undoes the late switch.
+        let mut later = hal;
+        assert!(recover_stale(&mut later, &token_path));
+        assert_eq!(
+            state.lock().unwrap().default_input.as_deref(),
+            Some("RealMic")
+        );
         assert!(!token_path.exists());
         let _ = fs::remove_dir_all(token_path.parent().unwrap());
     }
