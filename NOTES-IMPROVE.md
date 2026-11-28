@@ -92,4 +92,24 @@ behaviour or poor error surfacing, L = papercut / note.
 
 ## Changes
 
-(filled in as commits land)
+| Commit | Fixes |
+|---|---|
+| cloud STT: bound the connect, surface close reasons, never paste twice or truncated | H1, H2, H3, H4, M1 |
+| style: cargo fmt | the fork's files weren't formatted (`scripts/check` stops at fmt) |
+| mic mute: never re-take hog mode, never lose a restore token, undo the swap on quit | H5, H6, H7, H8 |
+| cloud keys: read key presence from the Keychain once, not on every frame | M2 |
+| cloud batch: scale request and poll deadlines with the clip's length | M3 |
+| clippy: fix the warnings that failed the -D warnings gate | pre-existing clippy failures in the fork + one from M2 |
+
+### Proof
+
+- New event-merging tests (`src/transcription/cloud/event_tests.rs`) replay
+  the providers' documented message shapes (xAI: chunk final / utterance final
+  / `transcript.done`; AssemblyAI v3: `Begin`, `Turn` with `turn_order` and
+  `turn_is_formatted`, `Termination`) through a scripted transport.
+- Run against the untouched base (`3ad9d84d`, in a throwaway worktree, with
+  only the test helper adapted to the old `WsIncoming::Closed` unit variant):
+  **15 of the new tests fail** (all the duplicate-text, dropped-text,
+  truncated-success and stalled-connect cases) and all pass on this branch.
+- Mic mute: the mock HAL now models CoreAudio's documented toggle semantics
+  and missing devices; 10 new tests cover H5-H8.
