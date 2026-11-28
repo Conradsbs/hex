@@ -15,6 +15,7 @@ pub mod ws;
 pub mod xai;
 
 use std::io::Cursor;
+use std::time::Duration;
 
 use color_eyre::eyre::{Result, eyre};
 use serde::{Deserialize, Serialize};
@@ -297,6 +298,15 @@ pub fn require_api_key_from(
         Some(secret) if !secret.is_empty() => Ok(secret),
         _ => Err(provider.missing_key_error()),
     }
+}
+
+/// How long one batch request may take for a clip of `samples` (16 kHz): the
+/// base for a short dictation, plus a second per second of audio, which
+/// allows for uploading the 32 KB/s WAV at well under 1 Mbit/s and for the
+/// provider's processing. A fixed bound failed every long clip (a meeting
+/// import, a long dictation's fallback) on an ordinary connection.
+pub(crate) fn batch_timeout(base: Duration, samples: usize) -> Duration {
+    base + Duration::from_secs((samples / 16_000) as u64)
 }
 
 /// Converts normalized `[-1.0, 1.0]` f32 samples into signed 16-bit

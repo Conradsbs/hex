@@ -536,3 +536,17 @@ fn assemblyai_sends_terminate_exactly_once() {
         .count();
     assert_eq!(terminates, 1);
 }
+
+#[test]
+fn batch_requests_get_more_time_for_longer_clips() {
+    let base = Duration::from_secs(30);
+    assert_eq!(
+        super::batch_timeout(base, 16_000 * 5),
+        Duration::from_secs(35)
+    );
+    // A ten-minute meeting: 19 MB of WAV, ten more minutes.
+    assert_eq!(
+        super::batch_timeout(base, 16_000 * 600),
+        Duration::from_secs(630)
+    );
+}

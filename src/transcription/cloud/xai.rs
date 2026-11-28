@@ -463,8 +463,11 @@ pub fn transcribe_batch(
     body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
 
     let agent = crate::net::agent(rest_url, |c| {
-        c.timeout_global(Some(Duration::from_secs(45)))
-            .http_status_as_error(false)
+        c.timeout_global(Some(super::batch_timeout(
+            Duration::from_secs(45),
+            samples.len(),
+        )))
+        .http_status_as_error(false)
     });
     let auth = format!("Bearer {key}");
     let mut resp = agent

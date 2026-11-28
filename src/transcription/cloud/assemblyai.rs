@@ -28,6 +28,8 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const FINALIZE_TIMEOUT: Duration = Duration::from_secs(4);
 const REST_POLL_INTERVAL: Duration = Duration::from_millis(300);
 const REST_POLL_DEADLINE: Duration = Duration::from_secs(60);
+/// One REST request for a short clip; longer clips get more (`batch_timeout`).
+const REST_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub fn streaming_url(base: &str) -> String {
     let sep = if base.contains('?') { '&' } else { '?' };
@@ -365,8 +367,11 @@ pub fn transcribe_batch(
     let wav = encode_wav_16k_mono(samples)?;
     let upload_url = format!("{}/upload", rest_base.trim_end_matches('/'));
     let agent = crate::net::agent(&upload_url, |c| {
-        c.timeout_global(Some(Duration::from_secs(30)))
-            .http_status_as_error(false)
+        c.timeout_global(Some(super::batch_timeout(
+            REST_REQUEST_TIMEOUT,
+            samples.len(),
+        )))
+        .http_status_as_error(false)
     });
 
     let mut upload_resp = agent
@@ -452,7 +457,7 @@ pub fn transcribe_batch(
         rest_base.trim_end_matches('/'),
         current.id
     );
-    let deadline = Instant::now() + REST_POLL_DEADLINE;
+    let deadline = Instant::now() + super::batch_timeout(REST_POLL_DEADLINE, samples.len());
     while matches!(current.status.as_str(), "queued" | "processing") {
         if Instant::now() >= deadline {
             return Err("AssemblyAI transcription timed out".into());
