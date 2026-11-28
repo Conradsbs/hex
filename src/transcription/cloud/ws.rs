@@ -242,7 +242,12 @@ impl CloudWsTransport for TungsteniteTransport {
 /// Connect helpers still running (most only briefly; one blocked on a
 /// stalled resolver until the OS gives up).
 static PENDING_CONNECTS: AtomicUsize = AtomicUsize::new(0);
+#[cfg(not(test))]
 const MAX_PENDING_CONNECTS: usize = 3;
+// Tests connect to loopback servers in parallel; the cap guards against a
+// stalled resolver, which they never hit.
+#[cfg(test)]
+const MAX_PENDING_CONNECTS: usize = 64;
 
 struct PendingConnect;
 

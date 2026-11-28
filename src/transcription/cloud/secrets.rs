@@ -420,7 +420,13 @@ impl PresenceCache {
                         self.publish_read(provider, generation, present);
                         present
                     }
-                    Err(_) => false,
+                    // A failed read (a denied Keychain prompt, a locked
+                    // keychain) counts as absent until the answer expires, so
+                    // views asking every frame don't ask the user every frame.
+                    Err(_) => {
+                        self.publish_read(provider, generation, false);
+                        false
+                    }
                 }
             }
         }
@@ -540,20 +546,17 @@ mod presence_tests {
     }
 
     #[test]
-    fn a_failed_read_or_write_is_asked_again() {
+    fn a_failed_read_backs_off_and_a_failed_write_is_asked_again() {
+        let key = || Ok(Some(SecretString::new("k")));
         let cache = PresenceCache::new();
-        assert!(!cache.present(CloudProvider::AssemblyAi, || Err("locked".into())));
-        assert!(
-            cache.present(CloudProvider::AssemblyAi, || Ok(Some(SecretString::new(
-                "k"
-            ))))
-        );
+        assert!(!cache.present(CloudProvider::AssemblyAi, || Err("denied".into())));
+        // A denied Keychain prompt is not asked again on the next frame.
+        assert!(!cache.present(CloudProvider::AssemblyAi, || unreachable!("backing off")));
+        cache.forget(CloudProvider::AssemblyAi);
+        assert!(cache.present(CloudProvider::AssemblyAi, key));
+        // A failed write may or may not have changed the store: ask it.
         cache.after_write(CloudProvider::AssemblyAi, false, &Err("denied".into()));
-        assert!(
-            cache.present(CloudProvider::AssemblyAi, || Ok(Some(SecretString::new(
-                "k"
-            ))))
-        );
+        assert!(cache.present(CloudProvider::AssemblyAi, key));
     }
 
     #[test]

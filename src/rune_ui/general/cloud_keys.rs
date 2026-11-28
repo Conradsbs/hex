@@ -41,6 +41,11 @@ impl CloudKeyEditor {
 }
 
 pub(super) fn has_key(ui: &Ui, provider: CloudProvider) -> bool {
+    // A live window asks the (cached) store, so a key added or removed
+    // outside Hex shows here too; macOS keeps the window state while hidden.
+    if ui.live() {
+        return cloud::has_api_key(provider);
+    }
     match provider {
         CloudProvider::AssemblyAi => ui.settings.cloud_stt.assemblyai_has_key,
         CloudProvider::XaiGrok => ui.settings.cloud_stt.xai_grok_has_key,

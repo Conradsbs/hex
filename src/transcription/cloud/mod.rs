@@ -108,6 +108,8 @@ pub struct CloudTranscriber {
     provider: CloudProvider,
     selection: TranscriptionSelection,
     endpoints: CloudEndpoints,
+    // Settings and `hex status` read it through the Linux and Windows host.
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
     backend: SpeechBackend,
     #[cfg(test)]
     store: Option<std::sync::Arc<dyn SecretStore>>,
@@ -145,7 +147,7 @@ impl CloudTranscriber {
         })
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, any(target_os = "linux", target_os = "windows")))]
     pub fn load_for_test(
         selection: &TranscriptionSelection,
         endpoints: CloudEndpoints,
@@ -180,6 +182,7 @@ impl CloudTranscriber {
         require_api_key(self.provider)
     }
 
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
     pub fn provider(&self) -> CloudProvider {
         self.provider
     }
@@ -198,6 +201,7 @@ impl CloudTranscriber {
         self.selection == *selection
     }
 
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
     pub fn backend(&self) -> &SpeechBackend {
         &self.backend
     }
