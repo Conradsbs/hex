@@ -107,6 +107,7 @@ behaviour or poor error surfacing, L = papercut / note.
 | review pass 2 | see Review below |
 | review pass 3 | see Review below |
 | review pass 4 | see Review below |
+| review pass 5 | see Review below |
 
 ### Review
 
@@ -142,6 +143,10 @@ Pass 4 found 4: accepted 1 (macOS dead code in the fork's cloud
 transcriber), 3 (key rows read live presence), 4 (test-only connect cap);
 accepted 2 in part (denied reads back off for the TTL; kept on the calling
 thread, since an allowed read takes milliseconds at most every 30 s).
+
+Pass 5 found 2, both accepted: confirm the default-input swap landed before
+counting it engaged; key presence by attribute-only Keychain lookup (never
+prompts). Also fixed `src/rune_ui.rs` crossing the 1,500-line cap.
 
 ### Proof
 
