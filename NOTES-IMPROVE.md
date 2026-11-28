@@ -1,0 +1,95 @@
+# Hex fork reliability pass (t3/hex-improve-reliability)
+
+- Base: `3ad9d84d` (`fix: stop xAI Grok STT from pasting every dictation twice`),
+  the tip of `origin/feat/mute-others-and-cloud-stt` after `git fetch` on
+  2026-11-28 (origin reachable; local branch was identical).
+- Scope: the fork's own Rust code (cloud STT: AssemblyAI + xAI Grok, the
+  WebSocket transport, Keychain/secret storage, hog-mode "mute other apps'
+  mic", their settings) plus what it touches in the engine.
+- Machine: Beelink (Linux). macOS-only code (CoreAudio HAL, Keychain) can only
+  be reviewed and tested through its mockable seams here: anything marked
+  **unproven on device** needs a real Mac.
+- No other thread was editing this branch or these files (`git worktree list`:
+  only the main checkout at the same commit).
+
+## Audit
+
+Severity: H = data loss / stuck app / system state left broken, M = wrong
+behaviour or poor error surfacing, L = papercut / note.
+
+### Cloud STT
+
+- **H1** `cloud/ws.rs:57` `tungstenite::connect` has no connect, TLS, or
+  upgrade timeout, and the socket never gets a write timeout
+  (`ws.rs:140-152`). The connect runs on the transcription engine thread, so a
+  captive portal, a black-holed route or a stalled TLS handshake blocks every
+  later dictation indefinitely; `PendingTranscript::wait` never sees `Started`,
+  so its job deadline never arms. A stalled network mid-dictation can block
+  `send` the same way.
+- **H2** `assemblyai.rs:178`, `xai.rs:427`: a socket the server closes in the
+  middle of a dictation (session expiry, auth failure, network reset) is
+  treated as a clean end. `finalize` then returns whatever was heard so far as
+  a successful transcript, so the batch fallback never runs and the end of the
+  dictation is silently dropped. The same happens when the provider never
+  confirms the end (`Termination` / `transcript.done`) within the finalize
+  timeout while words are still unfinalized.
+- **H3** `assemblyai.rs:189-203`: every `end_of_turn` Turn is appended. The
+  v3 protocol can send an unformatted and then a formatted `end_of_turn` for the
+  same `turn_order` ("A turn is complete on the message where both
+  `end_of_turn` and `turn_is_formatted` are true"), which pastes that turn
+  twice.
+- **H4** `xai.rs:450-466`, `xai.rs:406`: chunk finals are appended blindly. The
+  fork's own fixture shows cumulative chunk finals (each restating the
+  utterance so far); without a later `speech_final` (finalize timeout, socket
+  drop) the dictation pastes duplicated text. `transcript.done` text replaces
+  everything heard even when it is shorter than what was committed, which drops
+  earlier utterances if the server's done event only restates the tail.
+- **M1** `ws.rs:122`: close frames lose their code and reason, so an auth or
+  quota close surfaces as "stream already terminated".
+- **M2** `models.rs:506` → `secrets.rs:337`: `is_installed` reads the Keychain
+  for cloud models, and the picker (`rune_ui/picker.rs:118`) and History's
+  Transcribe again list (`rune_ui/history.rs:545`) call it while building
+  views: one Keychain read per cloud model per frame.
+- **M3** `assemblyai.rs:263,30`: the batch fallback uploads with a fixed 30 s
+  global timeout and polls for at most 60 s, regardless of clip length, so a
+  long clip (meeting import, a long dictation's fallback) times out on a normal
+  connection.
+- **L1** `app_settings.rs` `cloud_stt.*_has_key` mirrors Keychain state into
+  `settings.json`; it can drift if a key is removed outside Hex. Only the window
+  reads it and it is refreshed on open, so left as is.
+- **L2** The WebSocket path ignores the system HTTP proxy that `crate::net`
+  honours for REST. Not changed (needs a CONNECT tunnel); noted.
+- **L3** With a cloud model selected, meeting chunks and `/transcribe` clips
+  also go to the provider over REST, and each runs on the engine thread for the
+  network round-trip. By design of the fork; noted.
+
+### Mute other apps' microphones (macOS)
+
+- **H5** `other_apps_mic_mute.rs:255`: CoreAudio's `kAudioDevicePropertyHogMode`
+  setter is a toggle ("the value passed in is ignored … if the current process
+  owns exclusive access, it is released … if no process has exclusive access,
+  this process gains ownership"). `restore()` toggles unconditionally, so if
+  hog mode was already released (device reconfigured, coreaudiod restart) the
+  "restore" *acquires* it and leaves every other app without a microphone until
+  Hex quits.
+- **H6** `other_apps_mic_mute.rs:270-290` + `write_token` at `:141/:203`: when a
+  runtime restore fails (e.g. the previous default input was unplugged), the
+  system default input stays on the silent Hex Microphone until the next launch,
+  and the next dictation overwrites the restore token, so the original default
+  device is lost for good.
+- **H7** `desktop/process_exit.rs:151`: quitting ends with `_exit` after a 5 s
+  deadline; if the environment thread hasn't dropped its guard by then, the
+  default-input swap is never undone and stays on the silent Hex Microphone
+  after Hex quits (until Hex is launched again).
+- **H8** `recording_environment.rs:159`: launch recovery runs at every listener
+  start and treats this process's own live token as stale, so a listener
+  restart during a dictation un-mutes mid-dictation and races the live guard.
+- **L4** Mute other apps' mic defaults ON, against the repo's "new features land
+  in Labs, off by default" rule. Left as the fork's deliberate choice; noted.
+- **L5** Fallback swap + Hex capturing "System default": the default-input
+  listener sees Hex Microphone during the swap and may briefly re-resolve to
+  the built-in stand-in after the capture. Unproven on device; noted only.
+
+## Changes
+
+(filled in as commits land)

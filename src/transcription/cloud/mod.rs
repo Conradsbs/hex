@@ -36,6 +36,7 @@ pub enum CloudProvider {
 }
 
 impl CloudProvider {
+    #[cfg(test)]
     pub const ALL: [Self; 2] = [Self::AssemblyAi, Self::XaiGrok];
 
     #[allow(dead_code)]
@@ -348,6 +349,39 @@ pub(crate) fn join_transcript(committed: &[String], tentative: &str) -> String {
     parts.join(" ")
 }
 
+/// `text` lowercased into its words, punctuation dropped: what two renderings
+/// of the same speech share ("Hello, world." and "hello world").
+pub(crate) fn normalized_words(text: &str) -> Vec<String> {
+    text.split_whitespace()
+        .map(|word| {
+            word.chars()
+                .filter(|c| c.is_alphanumeric())
+                .flat_map(char::to_lowercase)
+                .collect::<String>()
+        })
+        .filter(|word| !word.is_empty())
+        .collect()
+}
+
+/// Whether `whole` begins with every word of `head`, ignoring case and
+/// punctuation. An empty `head` is a prefix of anything.
+pub(crate) fn starts_with_words(whole: &[String], head: &[String]) -> bool {
+    whole.len() >= head.len() && whole[..head.len()] == *head
+}
+
+/// Whether `whole` ends with every word of `tail`.
+pub(crate) fn ends_with_words(whole: &[String], tail: &[String]) -> bool {
+    whole.len() >= tail.len() && whole[whole.len() - tail.len()..] == *tail
+}
+
+/// Whether the words of `needle` appear contiguously in `haystack`.
+pub(crate) fn contains_words(haystack: &[String], needle: &[String]) -> bool {
+    needle.is_empty()
+        || haystack
+            .windows(needle.len())
+            .any(|window| window == needle)
+}
+
 /// Strips known secret values, `Authorization` header values, and `token=` /
 /// `api_key=` query parameters from error and log text.
 pub fn redact_secrets(input: &str, secrets: &[&str]) -> String {
@@ -422,5 +456,7 @@ fn redact_query_tokens(input: &str) -> String {
     out
 }
 
+#[cfg(test)]
+mod event_tests;
 #[cfg(test)]
 mod tests;

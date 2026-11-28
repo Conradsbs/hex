@@ -699,3 +699,94 @@ fn transcription_engine_streams_cloud_provider_end_to_end() {
     assert_eq!(outcome.text, "Engine live stream works.");
     server.join().unwrap();
 }
+
+#[test]
+fn websocket_connect_gives_up_on_a_server_that_never_answers() {
+    // A captive portal or stalled proxy: TCP connects, the upgrade never
+    // answers. The connect runs on the engine thread, so it must end.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let holder = thread::spawn(move || {
+        let (socket, _) = listener.accept().unwrap();
+        thread::sleep(Duration::from_millis(1500));
+        drop(socket);
+    });
+    let started = Instant::now();
+    let result = super::ws::TungsteniteTransport::connect_within(
+        &format!("ws://{addr}/v1/stt"),
+        &[("Authorization", "Bearer sk-stalled-secret")],
+        vec!["sk-stalled-secret".into()],
+        Duration::from_millis(300),
+    );
+    let error = result.err().expect("a silent server fails the connect");
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "connect took {:?}",
+        started.elapsed()
+    );
+    assert!(error.contains("timed out"), "{error}");
+    assert!(!error.contains("sk-stalled-secret"), "{error}");
+    holder.join().unwrap();
+}
+
+#[test]
+fn websocket_close_frame_reason_reaches_the_stream_error() {
+    use super::ws::{CloudWsTransport, WsIncoming};
+    use tungstenite::protocol::CloseFrame;
+    use tungstenite::protocol::frame::coding::CloseCode;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = thread::spawn(move || {
+        let (socket, _) = listener.accept().unwrap();
+        let mut ws = tungstenite::accept(socket).unwrap();
+        ws.close(Some(CloseFrame {
+            code: CloseCode::from(3005),
+            reason: "Session expired: key sk-close-secret".into(),
+        }))
+        .unwrap();
+        // Let the close handshake finish.
+        let _ = ws.read();
+    });
+    let mut transport = super::ws::TungsteniteTransport::connect_within(
+        &format!("ws://{addr}/v3/ws"),
+        &[],
+        vec!["sk-close-secret".into()],
+        Duration::from_secs(2),
+    )
+    .unwrap();
+    let message = transport.recv_timeout(Duration::from_secs(2)).unwrap();
+    let Some(WsIncoming::Closed(Some(detail))) = message else {
+        panic!("expected an abnormal close, got {message:?}");
+    };
+    assert!(detail.contains("3005"), "{detail}");
+    assert!(detail.contains("Session expired"), "{detail}");
+    assert!(!detail.contains("sk-close-secret"), "{detail}");
+    drop(transport);
+    server.join().unwrap();
+}
+
+#[test]
+fn websocket_normal_close_carries_no_error() {
+    use super::ws::{CloudWsTransport, WsIncoming};
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = thread::spawn(move || {
+        let (socket, _) = listener.accept().unwrap();
+        let mut ws = tungstenite::accept(socket).unwrap();
+        ws.close(None).unwrap();
+        let _ = ws.read();
+    });
+    let mut transport = super::ws::TungsteniteTransport::connect_within(
+        &format!("ws://{addr}/v3/ws"),
+        &[],
+        Vec::new(),
+        Duration::from_secs(2),
+    )
+    .unwrap();
+    let message = transport.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert_eq!(message, Some(WsIncoming::Closed(None)));
+    drop(transport);
+    server.join().unwrap();
+}

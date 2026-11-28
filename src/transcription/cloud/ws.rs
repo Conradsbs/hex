@@ -3,22 +3,40 @@
 //! Production connects with `tungstenite` over platform TLS (`native-tls`);
 //! tests can either connect `TungsteniteTransport` to a local mock WebSocket
 //! server (`ws://127.0.0.1:<port>`) or plug in a fake `CloudWsTransport`.
+//!
+//! Every network step is bounded: the TCP connect, the TLS and HTTP upgrade
+//! (on a helper thread the caller abandons by shutting the socket down), and
+//! each write once connected. The connect runs on the transcription engine's
+//! thread, so an unbounded step would stall every later dictation.
 
 use std::io::ErrorKind;
-use std::net::TcpStream;
+use std::net::{Shutdown, TcpStream, ToSocketAddrs};
+use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use tungstenite::client::IntoClientRequest;
+use tungstenite::handshake::HandshakeError;
 use tungstenite::http::header::{HeaderName, HeaderValue};
+use tungstenite::protocol::frame::coding::CloseCode;
 use tungstenite::stream::MaybeTlsStream;
 use tungstenite::{Error as WsError, Message, WebSocket};
 
 use super::redact_secrets;
 
+/// The whole connect: DNS, TCP, TLS, and the HTTP upgrade.
+pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(6);
+/// How long one blocking write may wait once connected. A stalled network
+/// fails the stream (which falls back to the batch endpoint) instead of
+/// blocking the engine.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum WsIncoming {
     Text(String),
-    Closed,
+    /// The server closed the socket. `Some` carries a redacted description of
+    /// an abnormal close (any code but 1000 Normal), for the user-facing error.
+    Closed(Option<String>),
 }
 
 pub trait CloudWsTransport: Send {
@@ -31,6 +49,8 @@ pub trait CloudWsTransport: Send {
     fn close(&mut self);
 }
 
+type Socket = WebSocket<MaybeTlsStream<TcpStream>>;
+
 pub struct TungsteniteTransport {
     socket: WebSocket<MaybeTlsStream<TcpStream>>,
     secrets: Vec<String>,
@@ -41,6 +61,15 @@ impl TungsteniteTransport {
         url: &str,
         headers: &[(&str, &str)],
         secrets_to_redact: Vec<String>,
+    ) -> Result<Self, String> {
+        Self::connect_within(url, headers, secrets_to_redact, CONNECT_TIMEOUT)
+    }
+
+    pub fn connect_within(
+        url: &str,
+        headers: &[(&str, &str)],
+        secrets_to_redact: Vec<String>,
+        timeout: Duration,
     ) -> Result<Self, String> {
         let mut request = url.into_client_request().map_err(|error| {
             redact_with(&format!("invalid WebSocket URL: {error}"), &secrets_to_redact)
@@ -54,13 +83,7 @@ impl TungsteniteTransport {
             })?;
             request.headers_mut().insert(header_name, header_value);
         }
-        let (socket, _response) = tungstenite::connect(request).map_err(|error| {
-            let detail = match &error {
-                WsError::Http(resp) => {
-                    format!("server rejected WebSocket handshake with HTTP {}", resp.status())
-                }
-                _ => error.to_string(),
-            };
+        let socket = open_bounded(request, timeout).map_err(|detail| {
             redact_with(
                 &format!("could not connect to cloud transcription WebSocket: {detail}"),
                 &secrets_to_redact,
@@ -71,6 +94,7 @@ impl TungsteniteTransport {
             secrets: secrets_to_redact,
         };
         transport.set_nodelay(true);
+        transport.set_write_timeout(Some(WRITE_TIMEOUT));
         Ok(transport)
     }
 
@@ -81,6 +105,18 @@ impl TungsteniteTransport {
             }
             MaybeTlsStream::NativeTls(tls) => {
                 let _ = tls.get_ref().set_nodelay(nodelay);
+            }
+            _ => {}
+        }
+    }
+
+    fn set_write_timeout(&self, timeout: Option<Duration>) {
+        match self.socket.get_ref() {
+            MaybeTlsStream::Plain(tcp) => {
+                let _ = tcp.set_write_timeout(timeout);
+            }
+            MaybeTlsStream::NativeTls(tls) => {
+                let _ = tls.get_ref().set_write_timeout(timeout);
             }
             _ => {}
         }
@@ -119,7 +155,24 @@ impl TungsteniteTransport {
     fn read_once(&mut self) -> Result<Option<WsIncoming>, String> {
         match self.socket.read() {
             Ok(Message::Text(text)) => Ok(Some(WsIncoming::Text(text.to_string()))),
-            Ok(Message::Close(_)) => Ok(Some(WsIncoming::Closed)),
+            Ok(Message::Close(frame)) => {
+                // Answer the close now (tungstenite queued the reply), so
+                // the server isn't left waiting for the handshake to end.
+                let _ = self.socket.flush();
+                Ok(Some(WsIncoming::Closed(
+                frame
+                    .filter(|frame| frame.code != CloseCode::Normal)
+                    .map(|frame| {
+                        let code = u16::from(frame.code);
+                        let reason = frame.reason.trim();
+                        self.redact(&if reason.is_empty() {
+                            format!("the server closed the stream (code {code})")
+                        } else {
+                            format!("the server closed the stream (code {code}: {reason})")
+                        })
+                    }),
+                )))
+            }
             Ok(Message::Ping(payload)) => {
                 let _ = self.socket.send(Message::Pong(payload));
                 Ok(None)
@@ -130,7 +183,9 @@ impl TungsteniteTransport {
             {
                 Ok(None)
             }
-            Err(WsError::ConnectionClosed | WsError::AlreadyClosed) => Ok(Some(WsIncoming::Closed)),
+            Err(WsError::ConnectionClosed | WsError::AlreadyClosed) => {
+                Ok(Some(WsIncoming::Closed(None)))
+            }
             Err(error) => Err(self.redact(&format!("WebSocket read failed: {error}"))),
         }
     }
@@ -177,6 +232,89 @@ impl CloudWsTransport for TungsteniteTransport {
     fn close(&mut self) {
         self.set_nonblocking(false);
         let _ = self.socket.close(None);
+    }
+}
+
+/// Connects `request` within `timeout`. DNS, the TCP connect, and the TLS
+/// and HTTP upgrade run on a helper thread on blocking sockets with no
+/// timeouts, because tungstenite panics if a read times out mid-handshake.
+/// When the deadline passes, the socket is shut down, which fails the
+/// helper's blocked read so it ends on its own.
+fn open_bounded(request: tungstenite::handshake::client::Request, timeout: Duration) -> Result<Socket, String> {
+    let deadline = Instant::now() + timeout;
+    let uri = request.uri().clone();
+    let host = uri
+        .host()
+        .ok_or_else(|| "WebSocket URL has no host".to_string())?
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_owned();
+    let port = uri
+        .port_u16()
+        .unwrap_or(if uri.scheme_str() == Some("wss") { 443 } else { 80 });
+    // The helper parks a clone of the socket here so the caller can shut it
+    // down; `None` after the caller gave up tells a late helper to stop.
+    let abandon: Arc<Mutex<Option<Option<TcpStream>>>> = Arc::new(Mutex::new(Some(None)));
+    let helper_abandon = Arc::clone(&abandon);
+    let (reply, outcome) = mpsc::channel();
+    let spawned = std::thread::Builder::new()
+        .name("hex-cloud-ws-connect".into())
+        .spawn(move || {
+            let result = (|| -> Result<Socket, String> {
+                let addrs: Vec<_> = (host.as_str(), port)
+                    .to_socket_addrs()
+                    .map_err(|error| format!("could not resolve {host}: {error}"))?
+                    .collect();
+                let mut last = format!("no address found for {host}");
+                let mut tcp = None;
+                for addr in addrs {
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    if left.is_zero() {
+                        break;
+                    }
+                    match TcpStream::connect_timeout(&addr, left) {
+                        Ok(stream) => {
+                            tcp = Some(stream);
+                            break;
+                        }
+                        Err(error) => last = format!("could not reach {host}: {error}"),
+                    }
+                }
+                let tcp = tcp.ok_or(last)?;
+                {
+                    let mut slot = helper_abandon.lock().unwrap_or_else(|e| e.into_inner());
+                    match slot.as_mut() {
+                        Some(parked) => *parked = tcp.try_clone().ok(),
+                        None => return Err("connect abandoned".into()),
+                    }
+                }
+                tungstenite::client_tls_with_config(request, tcp, None, None)
+                    .map(|(socket, _response)| socket)
+                    .map_err(|error| match error {
+                        HandshakeError::Failure(WsError::Http(response)) => format!(
+                            "server rejected WebSocket handshake with HTTP {}",
+                            response.status()
+                        ),
+                        HandshakeError::Failure(error) => error.to_string(),
+                        HandshakeError::Interrupted(_) => "WebSocket handshake interrupted".into(),
+                    })
+            })();
+            // The caller may have stopped waiting; then this just drops.
+            let _ = reply.send(result);
+        });
+    if let Err(error) = spawned {
+        return Err(format!("could not start the connect: {error}"));
+    }
+    let left = deadline.saturating_duration_since(Instant::now());
+    match outcome.recv_timeout(left) {
+        Ok(result) => result,
+        Err(_) => {
+            let parked = abandon.lock().unwrap_or_else(|e| e.into_inner()).take();
+            if let Some(Some(tcp)) = parked {
+                let _ = tcp.shutdown(Shutdown::Both);
+            }
+            Err(format!("timed out after {} ms", timeout.as_millis()))
+        }
     }
 }
 

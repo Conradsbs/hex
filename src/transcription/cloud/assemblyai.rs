@@ -47,6 +47,13 @@ enum ServerEvent {
         transcript: String,
         #[serde(default)]
         end_of_turn: bool,
+        /// The turn's position in the session. Every Turn event of one turn
+        /// carries the same order, including a formatted restatement of an
+        /// already-ended turn.
+        #[serde(default)]
+        turn_order: Option<u64>,
+        #[serde(default)]
+        turn_is_formatted: bool,
     },
     Termination {
         #[allow(dead_code)]
@@ -60,12 +67,24 @@ enum ServerEvent {
     },
 }
 
+/// One ended turn's text, keyed by its `turn_order` when the server sent one.
+#[derive(Debug)]
+struct EndedTurn {
+    order: Option<u64>,
+    text: String,
+    formatted: bool,
+}
+
 pub struct AssemblyAiStream {
     transport: Box<dyn CloudWsTransport>,
     secret: String,
     pcm_buffer: Vec<f32>,
-    committed: Vec<String>,
+    ended: Vec<EndedTurn>,
+    /// The open turn's text so far, and its order.
     tentative: String,
+    tentative_order: Option<u64>,
+    /// `Terminate` went out: from here a close is the expected end.
+    terminate_sent: bool,
     terminated: bool,
     error: Option<String>,
 }
@@ -93,13 +112,19 @@ impl AssemblyAiStream {
             transport: Box::new(NoopTransport),
             secret,
             pcm_buffer: Vec::new(),
-            committed: Vec::new(),
+            ended: Vec::new(),
             tentative: String::new(),
+            tentative_order: None,
+            terminate_sent: false,
             terminated: false,
             error: None,
         };
         if let Some(msg) = transport.recv_timeout(HANDSHAKE_TIMEOUT)? {
             stream.handle_incoming(msg)?;
+        }
+        if let Some(error) = &stream.error {
+            transport.close();
+            return Err(error.clone());
         }
         stream.transport = transport;
         Ok(stream)
@@ -122,9 +147,18 @@ impl AssemblyAiStream {
         self.drain_incoming()
     }
 
+    /// Ends the session and returns its text. Any doubt that the text is
+    /// complete is an error, so the caller transcribes the whole clip through
+    /// the batch endpoint instead of pasting a truncated dictation: a socket
+    /// that closed early, or a session that never confirmed its end while a
+    /// turn was still open.
     pub fn finalize(&mut self) -> Result<String, String> {
         if let Some(error) = &self.error {
             return Err(error.clone());
+        }
+        if self.terminated {
+            // Closed before we asked it to end, without an error event.
+            return Err(self.early_close_error(None));
         }
         // Flush any remaining buffered samples padded to the 50 ms floor if needed.
         if !self.pcm_buffer.is_empty() {
@@ -136,31 +170,57 @@ impl AssemblyAiStream {
                 self.transport.send_binary(encode_pcm_s16le(chunk))?;
             }
         }
-        if !self.terminated {
-            self.transport
-                .send_text(r#"{"type":"Terminate"}"#.to_string())?;
-            let deadline = Instant::now() + FINALIZE_TIMEOUT;
-            while !self.terminated && Instant::now() < deadline {
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                match self.transport.recv_timeout(remaining)? {
-                    Some(msg) => self.handle_incoming(msg)?,
-                    None => break,
+        self.transport
+            .send_text(r#"{"type":"Terminate"}"#.to_string())?;
+        self.terminate_sent = true;
+        let deadline = Instant::now() + FINALIZE_TIMEOUT;
+        let mut confirmed = false;
+        while !self.terminated && Instant::now() < deadline {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            match self.transport.recv_timeout(remaining)? {
+                Some(WsIncoming::Text(raw)) => {
+                    let ended = self.handle_text(&raw)?;
+                    confirmed |= ended;
                 }
+                Some(closed @ WsIncoming::Closed(_)) => self.handle_incoming(closed)?,
+                None => break,
             }
         }
         self.transport.close();
+        if let Some(error) = &self.error {
+            return Err(error.clone());
+        }
+        if !confirmed && !self.tentative.is_empty() {
+            return Err(
+                "AssemblyAI did not confirm the end of the session; the last turn may be incomplete"
+                    .into(),
+            );
+        }
         Ok(self.full_text())
     }
 
     pub fn partial(&self) -> Partial {
         Partial {
-            stable: self.committed.join(" "),
+            stable: self.stable_text(),
             tentative: self.tentative.clone(),
         }
     }
 
+    fn stable_text(&self) -> String {
+        let parts: Vec<String> = self.ended.iter().map(|turn| turn.text.clone()).collect();
+        join_transcript(&parts, "")
+    }
+
     fn full_text(&self) -> String {
-        join_transcript(&self.committed, &self.tentative)
+        let parts: Vec<String> = self.ended.iter().map(|turn| turn.text.clone()).collect();
+        join_transcript(&parts, &self.tentative)
+    }
+
+    fn early_close_error(&self, detail: Option<String>) -> String {
+        match detail {
+            Some(detail) => format!("AssemblyAI ended the stream early: {detail}"),
+            None => "AssemblyAI closed the stream before the dictation finished".into(),
+        }
     }
 
     fn drain_incoming(&mut self) -> Result<(), String> {
@@ -175,53 +235,101 @@ impl AssemblyAiStream {
 
     fn handle_incoming(&mut self, msg: WsIncoming) -> Result<(), String> {
         match msg {
-            WsIncoming::Closed => {
+            WsIncoming::Closed(detail) => {
                 self.terminated = true;
+                if !self.terminate_sent || detail.is_some() {
+                    // An unasked-for close (or an abnormal one at any time)
+                    // means the text may be missing its end.
+                    let error = self.early_close_error(detail);
+                    self.error.get_or_insert(error);
+                    return Err(self.error.clone().unwrap_or_default());
+                }
                 Ok(())
             }
-            WsIncoming::Text(raw) => {
-                let Ok(event) = serde_json::from_str::<ServerEvent>(&raw) else {
-                    // Ignore unknown/informational message types rather than breaking the stream.
-                    return Ok(());
-                };
-                match event {
-                    ServerEvent::Begin { .. } | ServerEvent::SpeechStarted {} => Ok(()),
-                    ServerEvent::Turn {
-                        transcript,
-                        end_of_turn,
-                    } => {
-                        let trimmed = transcript.trim();
-                        if end_of_turn {
-                            if !trimmed.is_empty() {
-                                self.committed.push(trimmed.to_owned());
-                            }
-                            self.tentative.clear();
-                        } else {
-                            self.tentative = trimmed.to_owned();
-                        }
-                        Ok(())
-                    }
-                    ServerEvent::Termination { .. } => {
-                        self.terminated = true;
-                        Ok(())
-                    }
-                    ServerEvent::Error { error, message } => {
-                        let detail = error
-                            .or(message)
-                            .unwrap_or_else(|| "AssemblyAI streaming error".to_string());
-                        let sanitized = redact_secrets(&detail, &[&self.secret]);
-                        self.error = Some(sanitized.clone());
-                        Err(sanitized)
-                    }
+            WsIncoming::Text(raw) => self.handle_text(&raw).map(drop),
+        }
+    }
+
+    /// Applies one server event; true once the session confirmed its end.
+    fn handle_text(&mut self, raw: &str) -> Result<bool, String> {
+        let Ok(event) = serde_json::from_str::<ServerEvent>(raw) else {
+            // Ignore unknown/informational message types rather than breaking the stream.
+            return Ok(false);
+        };
+        match event {
+            ServerEvent::Begin { .. } | ServerEvent::SpeechStarted {} => Ok(false),
+            ServerEvent::Turn {
+                transcript,
+                end_of_turn,
+                turn_order,
+                turn_is_formatted,
+            } => {
+                let trimmed = transcript.trim();
+                if end_of_turn {
+                    self.end_turn(turn_order, trimmed, turn_is_formatted);
+                } else if turn_order.is_none()
+                    || !self.ended.iter().any(|turn| turn.order == turn_order)
+                {
+                    // A late partial of a turn that already ended is stale.
+                    self.tentative = trimmed.to_owned();
+                    self.tentative_order = turn_order;
                 }
+                Ok(false)
+            }
+            ServerEvent::Termination { .. } => {
+                self.terminated = true;
+                Ok(true)
+            }
+            ServerEvent::Error { error, message } => {
+                let detail = error
+                    .or(message)
+                    .unwrap_or_else(|| "AssemblyAI streaming error".to_string());
+                let sanitized = redact_secrets(&detail, &[&self.secret]);
+                self.error = Some(sanitized.clone());
+                Err(sanitized)
             }
         }
+    }
+
+    /// Records an ended turn once. The server may end a turn twice (raw, then
+    /// formatted); the second restates the first, so it replaces it.
+    fn end_turn(&mut self, order: Option<u64>, text: &str, formatted: bool) {
+        if self.tentative_order == order || order.is_none() {
+            self.tentative.clear();
+            self.tentative_order = None;
+        }
+        let existing = match order {
+            Some(_) => self.ended.iter_mut().find(|turn| turn.order == order),
+            // No order to match on: only an exact restatement of the last
+            // turn is the same turn.
+            None => self.ended.last_mut().filter(|turn| {
+                turn.order.is_none()
+                    && super::normalized_words(&turn.text) == super::normalized_words(text)
+            }),
+        };
+        match existing {
+            Some(turn) => {
+                if !text.is_empty() && (formatted || !turn.formatted) {
+                    turn.text = text.to_owned();
+                    turn.formatted = formatted;
+                }
+            }
+            None if text.is_empty() => {}
+            None => self.ended.push(EndedTurn {
+                order,
+                text: text.to_owned(),
+                formatted,
+            }),
+        }
+        // Turns arrive in order, but a restatement can trail a newer turn.
+        self.ended
+            .sort_by_key(|turn| turn.order.unwrap_or(u64::MAX));
     }
 }
 
 impl Drop for AssemblyAiStream {
     fn drop(&mut self) {
-        if !self.terminated {
+        if !self.terminated && !self.terminate_sent {
             let _ = self
                 .transport
                 .send_text(r#"{"type":"Terminate"}"#.to_string());

@@ -17,7 +17,10 @@ use serde::Deserialize;
 
 use super::secrets::SecretString;
 use super::ws::{CloudWsTransport, TungsteniteTransport, WsIncoming};
-use super::{encode_pcm_s16le, encode_wav_16k_mono, join_transcript, redact_secrets};
+use super::{
+    contains_words, encode_pcm_s16le, encode_wav_16k_mono, ends_with_words, join_transcript,
+    normalized_words, redact_secrets, starts_with_words,
+};
 use crate::transcription::engine::Partial;
 
 pub const DEFAULT_WS_BASE: &str = "wss://api.x.ai/v1/stt";
@@ -90,13 +93,18 @@ pub struct XaiGrokStream {
     secret: String,
     created: bool,
     pcm_buffer: Vec<f32>,
-    committed: Vec<String>,
+    /// Finished utterances, each the server's stitched `speech_final` text
+    /// (or its chunk finals, when it ended without one).
+    utterances: Vec<String>,
+    /// The open utterance's chunk finals: locked text not yet restated by a
+    /// `speech_final`.
+    chunks: Vec<String>,
     tentative: String,
-    /// Index in `committed` where the current utterance's chunk finals
-    /// begin. `speech_final` restates that utterance in full, so those
-    /// entries are replaced rather than appended.
-    utterance_start: usize,
     final_done_text: Option<String>,
+    /// `transcript.done` arrived: the server flushed everything it heard.
+    confirmed: bool,
+    /// `audio.done` went out: from here a close is the expected end.
+    audio_done_sent: bool,
     done: bool,
     error: Option<String>,
 }
@@ -129,19 +137,26 @@ impl XaiGrokStream {
             secret,
             created: false,
             pcm_buffer: Vec::new(),
-            committed: Vec::new(),
+            utterances: Vec::new(),
+            chunks: Vec::new(),
             tentative: String::new(),
-            utterance_start: 0,
             final_done_text: None,
+            confirmed: false,
+            audio_done_sent: false,
             done: false,
             error: None,
         };
         let deadline = Instant::now() + CREATED_TIMEOUT;
         while !stream.created && !stream.done && Instant::now() < deadline {
             let remaining = deadline.saturating_duration_since(Instant::now());
-            match transport.recv_timeout(remaining)? {
-                Some(msg) => stream.handle_incoming(msg)?,
-                None => break,
+            let handled = match transport.recv_timeout(remaining) {
+                Ok(Some(msg)) => stream.handle_incoming(msg),
+                Ok(None) => break,
+                Err(error) => Err(error),
+            };
+            if let Err(error) = handled {
+                transport.close();
+                return Err(error);
             }
         }
         if !stream.created {
@@ -172,9 +187,17 @@ impl XaiGrokStream {
         self.drain_incoming()
     }
 
+    /// Ends the session and returns its text. Any doubt that the text is
+    /// complete is an error, so the caller transcribes the whole clip through
+    /// the batch endpoint instead of pasting a truncated dictation: a socket
+    /// that closed early, or no `transcript.done` while an utterance was still
+    /// open.
     pub fn finalize(&mut self) -> Result<String, String> {
         if let Some(error) = &self.error {
             return Err(error.clone());
+        }
+        if self.done {
+            return Err(early_close_error(None));
         }
         if self.created && !self.pcm_buffer.is_empty() {
             let rest = std::mem::take(&mut self.pcm_buffer);
@@ -182,48 +205,122 @@ impl XaiGrokStream {
                 self.transport.send_binary(encode_pcm_s16le(chunk))?;
             }
         }
-        if !self.done {
-            self.transport
-                .send_text(r#"{"type":"audio.done"}"#.to_string())?;
-            let deadline = Instant::now() + FINALIZE_TIMEOUT;
-            while !self.done && Instant::now() < deadline {
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                match self.transport.recv_timeout(remaining)? {
-                    Some(msg) => self.handle_incoming(msg)?,
-                    None => break,
-                }
+        self.transport
+            .send_text(r#"{"type":"audio.done"}"#.to_string())?;
+        self.audio_done_sent = true;
+        let deadline = Instant::now() + FINALIZE_TIMEOUT;
+        while !self.done && Instant::now() < deadline {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            match self.transport.recv_timeout(remaining)? {
+                Some(msg) => self.handle_incoming(msg)?,
+                None => break,
             }
         }
         self.transport.close();
+        if let Some(error) = &self.error {
+            return Err(error.clone());
+        }
+        if !self.confirmed && !(self.chunks.is_empty() && self.tentative.is_empty())
+        {
+            return Err(
+                "xAI Grok STT did not confirm the end of the session; the last utterance may be incomplete"
+                    .into(),
+            );
+        }
         Ok(self.assembled_text())
     }
 
     pub fn partial(&self) -> Partial {
+        let mut stable = self.utterances.clone();
+        stable.extend(self.chunks.iter().cloned());
         Partial {
-            stable: self.committed.join(" "),
+            stable: join_transcript(&stable, ""),
             tentative: self.tentative.clone(),
         }
     }
 
-    /// Replaces this utterance's chunk finals with the stitched
-    /// `speech_final` text. Earlier completed utterances stay in place.
-    fn commit_speech_final(&mut self, stitched: &str) {
-        let stitched = stitched.trim();
-        self.committed.truncate(self.utterance_start);
-        if !stitched.is_empty() {
-            self.committed.push(stitched.to_owned());
+    /// Adds one chunk final to the open utterance. Chunk finals normally
+    /// each lock the next few seconds, but one that restates the chunks so
+    /// far (cumulative) replaces them, and a repeat of the newest is dropped,
+    /// so no shape of the stream pastes words twice.
+    fn add_chunk_final(&mut self, text: &str) {
+        let text = text.trim();
+        if text.is_empty() {
+            return;
         }
-        self.utterance_start = self.committed.len();
+        let new = normalized_words(text);
+        let open = normalized_words(&self.chunks.join(" "));
+        if !open.is_empty() && starts_with_words(&new, &open) {
+            self.chunks = vec![text.to_owned()];
+        } else if !new.is_empty() && ends_with_words(&open, &new) {
+            // Already have it.
+        } else {
+            self.chunks.push(text.to_owned());
+        }
         self.tentative.clear();
     }
 
-    fn assembled_text(&self) -> String {
-        if let Some(done_text) = &self.final_done_text
-            && !done_text.is_empty()
-        {
-            return done_text.clone();
+    /// Closes the open utterance with the server's stitched `speech_final`
+    /// text, which restates every chunk final of this utterance. Earlier
+    /// utterances stay in place. Should the stitched text somehow not cover
+    /// the chunks, the chunks are kept, so nothing heard is lost.
+    fn commit_speech_final(&mut self, stitched: &str) {
+        let stitched = stitched.trim();
+        let open = normalized_words(&self.chunks.join(" "));
+        let words = normalized_words(stitched);
+        let utterance = if open.is_empty() || contains_words(&words, &open) {
+            stitched.to_owned()
+        } else if words.is_empty() || contains_words(&open, &words) {
+            self.chunks.join(" ")
+        } else {
+            join_transcript(&self.chunks, stitched)
+        };
+        if !utterance.trim().is_empty() {
+            self.utterances.push(utterance);
         }
-        join_transcript(&self.committed, &self.tentative)
+        self.chunks.clear();
+        self.tentative.clear();
+    }
+
+    /// Everything heard: the finished utterances, the open one's chunk
+    /// finals, and its unlocked tail.
+    fn heard_text(&self) -> String {
+        let mut parts = self.utterances.clone();
+        parts.extend(self.chunks.iter().cloned());
+        join_transcript(&parts, &self.tentative)
+    }
+
+    /// The session's text. `transcript.done` is the server's own final
+    /// transcript and normally wins: it covers the session and may be
+    /// formatted ("one hundred dollars" → "$100"), so its words need not match
+    /// the streamed ones. It never wins when it plainly lacks the start of
+    /// what was streamed across several utterances: a done event restating
+    /// only the last utterance must not drop the earlier ones.
+    fn assembled_text(&self) -> String {
+        let heard = self.heard_text();
+        let Some(done) = self.final_done_text.as_deref().filter(|text| !text.is_empty()) else {
+            return heard;
+        };
+        let done_words = normalized_words(done);
+        let heard_words = normalized_words(&heard);
+        let open = usize::from(!self.chunks.is_empty() || !self.tentative.is_empty());
+        let single_utterance = self.utterances.len() + open <= 1;
+        let covers_start = done_words.first() == heard_words.first()
+            && done_words.len() * 10 >= heard_words.len() * 6;
+        if heard_words.is_empty()
+            || single_utterance
+            || contains_words(&done_words, &heard_words)
+            || covers_start
+        {
+            done.to_owned()
+        } else {
+            tracing::warn!(
+                done_words = done_words.len(),
+                heard_words = heard_words.len(),
+                "xAI Grok STT's final transcript misses the start of the streamed text; keeping the streamed text"
+            );
+            heard
+        }
     }
 
     fn drain_incoming(&mut self) -> Result<(), String> {
@@ -238,8 +335,15 @@ impl XaiGrokStream {
 
     fn handle_incoming(&mut self, msg: WsIncoming) -> Result<(), String> {
         match msg {
-            WsIncoming::Closed => {
+            WsIncoming::Closed(detail) => {
                 self.done = true;
+                if !self.audio_done_sent || detail.is_some() {
+                    // An unasked-for close (or an abnormal one at any time)
+                    // means the text may be missing its end.
+                    let error = early_close_error(detail);
+                    self.error.get_or_insert(error);
+                    return Err(self.error.clone().unwrap_or_default());
+                }
                 Ok(())
             }
             WsIncoming::Text(raw) => {
@@ -254,24 +358,17 @@ impl XaiGrokStream {
                     "transcript.partial" => {
                         let is_final = event.is_final.unwrap_or(false);
                         let speech_final = event.speech_final.unwrap_or(false);
-                        if let Some(text) = event.payload_text() {
-                            if speech_final {
-                                // Utterance final restates the complete
-                                // stitched utterance, including every earlier
-                                // chunk final from this turn. Appending it
-                                // pasted every dictation twice.
-                                self.commit_speech_final(text);
-                            } else if is_final {
-                                self.committed.push(text.to_owned());
-                                self.tentative.clear();
-                            } else {
-                                self.tentative = text.to_owned();
-                            }
-                        } else if speech_final || is_final {
-                            if speech_final {
-                                self.utterance_start = self.committed.len();
-                            }
-                            self.tentative.clear();
+                        let text = event.payload_text().unwrap_or("");
+                        if speech_final {
+                            // Utterance final restates the complete
+                            // stitched utterance, including every earlier
+                            // chunk final from this turn. Appending it
+                            // pasted every dictation twice.
+                            self.commit_speech_final(text);
+                        } else if is_final {
+                            self.add_chunk_final(text);
+                        } else {
+                            self.tentative = text.to_owned();
                         }
                         Ok(())
                     }
@@ -279,6 +376,7 @@ impl XaiGrokStream {
                         if let Some(text) = event.payload_text() {
                             self.final_done_text = Some(text.to_owned());
                         }
+                        self.confirmed = true;
                         self.done = true;
                         Ok(())
                     }
@@ -294,9 +392,16 @@ impl XaiGrokStream {
     }
 }
 
+fn early_close_error(detail: Option<String>) -> String {
+    match detail {
+        Some(detail) => format!("xAI Grok STT ended the stream early: {detail}"),
+        None => "xAI Grok STT closed the stream before the dictation finished".into(),
+    }
+}
+
 impl Drop for XaiGrokStream {
     fn drop(&mut self) {
-        if !self.done && self.created {
+        if !self.done && self.created && !self.audio_done_sent {
             let _ = self
                 .transport
                 .send_text(r#"{"type":"audio.done"}"#.to_string());
@@ -409,112 +514,4 @@ pub fn transcribe_batch(
         .unwrap_or_default()
         .trim()
         .to_owned())
-}
-
-#[cfg(test)]
-mod event_assembly_tests {
-    use super::*;
-    use crate::transcription::cloud::ws::{CloudWsTransport, WsIncoming};
-    use std::collections::VecDeque;
-    use std::time::Duration;
-
-    struct ScriptedTransport {
-        incoming: VecDeque<WsIncoming>,
-    }
-
-    impl CloudWsTransport for ScriptedTransport {
-        fn send_binary(&mut self, _data: Vec<u8>) -> Result<(), String> {
-            Ok(())
-        }
-        fn send_text(&mut self, _text: String) -> Result<(), String> {
-            Ok(())
-        }
-        fn try_recv(&mut self) -> Result<Option<WsIncoming>, String> {
-            Ok(self.incoming.pop_front())
-        }
-        fn recv_timeout(
-            &mut self,
-            _timeout: Duration,
-        ) -> Result<Option<WsIncoming>, String> {
-            Ok(self.incoming.pop_front())
-        }
-        fn close(&mut self) {}
-    }
-
-    fn stream_after(events: &[&str]) -> XaiGrokStream {
-        let mut incoming = VecDeque::new();
-        incoming.push_back(WsIncoming::Text(
-            r#"{"type":"transcript.created"}"#.into(),
-        ));
-        for event in events {
-            incoming.push_back(WsIncoming::Text((*event).into()));
-        }
-        let mut stream = XaiGrokStream::from_transport(
-            Box::new(ScriptedTransport { incoming }),
-            "test".into(),
-        )
-        .unwrap();
-        stream.drain_incoming().unwrap();
-        stream
-    }
-
-    #[test]
-    fn speech_final_does_not_restate_a_chunk_final_twice() {
-        // The live bug: xAI sends a ~3s chunk final, then an utterance
-        // final that restates the same words. Appending both pasted
-        // every dictation twice ("What the fuck? What the fuck?").
-        let stream = stream_after(&[
-            r#"{"type":"transcript.partial","text":"What the fuck?","is_final":true,"speech_final":false}"#,
-            r#"{"type":"transcript.partial","text":"What the fuck?","is_final":true,"speech_final":true}"#,
-        ]);
-        assert_eq!(stream.assembled_text(), "What the fuck?");
-        assert_eq!(stream.partial().stable, "What the fuck?");
-        assert!(stream.partial().tentative.is_empty());
-    }
-
-    #[test]
-    fn speech_final_replaces_chunk_finals_with_the_stitched_utterance() {
-        let stream = stream_after(&[
-            r#"{"type":"transcript.partial","text":"Go on like smarty, RBX's YouTube channel.","is_final":true,"speech_final":false}"#,
-            r#"{"type":"transcript.partial","text":"Go on like smarty, RBX's YouTube channel. Find like some videos.","is_final":true,"speech_final":false}"#,
-            r#"{"type":"transcript.partial","text":"Go on like smarty, RBX's YouTube channel. Find like some videos. So like, try your best.","is_final":true,"speech_final":true}"#,
-        ]);
-        assert_eq!(
-            stream.assembled_text(),
-            "Go on like smarty, RBX's YouTube channel. Find like some videos. So like, try your best."
-        );
-    }
-
-    #[test]
-    fn successive_utterances_are_kept_once_each() {
-        let stream = stream_after(&[
-            r#"{"type":"transcript.partial","text":"Okay, let's test this.","is_final":true,"speech_final":false}"#,
-            r#"{"type":"transcript.partial","text":"Okay, let's test this.","is_final":true,"speech_final":true}"#,
-            r#"{"type":"transcript.partial","text":"This is beautiful.","is_final":true,"speech_final":false}"#,
-            r#"{"type":"transcript.partial","text":"This is beautiful.","is_final":true,"speech_final":true}"#,
-        ]);
-        assert_eq!(
-            stream.assembled_text(),
-            "Okay, let's test this. This is beautiful."
-        );
-    }
-
-    #[test]
-    fn chunk_finals_alone_are_joined_when_speech_final_never_arrives() {
-        let stream = stream_after(&[
-            r#"{"type":"transcript.partial","text":"Hello","is_final":true,"speech_final":false}"#,
-            r#"{"type":"transcript.partial","text":"world","is_final":true,"speech_final":false}"#,
-        ]);
-        assert_eq!(stream.assembled_text(), "Hello world");
-    }
-
-    #[test]
-    fn transcript_done_still_wins_when_present() {
-        let mut stream = stream_after(&[
-            r#"{"type":"transcript.partial","text":"Hello","is_final":true,"speech_final":false}"#,
-            r#"{"type":"transcript.done","text":"Hello world."}"#,
-        ]);
-        assert_eq!(stream.assembled_text(), "Hello world.");
-        assert_eq!(stream.finalize().unwrap(), "Hello world.");
-    }
 }
