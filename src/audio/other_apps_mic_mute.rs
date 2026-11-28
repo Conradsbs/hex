@@ -310,6 +310,20 @@ impl<H: MicMuteHal> OtherAppsMicGuard<H> {
             hal.set_virtual_mic_silence(true);
             match hal.set_default_input_uid(HEX_MICROPHONE_UID) {
                 Ok(()) => {
+                    // Wait (briefly) until the HAL reports the switch, so a
+                    // restore never reads the old default while the switch is
+                    // still landing and deletes the token too early.
+                    let confirmed = (0..25).any(|attempt| {
+                        if attempt > 0 {
+                            std::thread::sleep(std::time::Duration::from_millis(10));
+                        }
+                        hal.default_input_uid().as_deref() == Some(HEX_MICROPHONE_UID)
+                    });
+                    if !confirmed {
+                        tracing::warn!(
+                            "the system default input did not report Hex Microphone yet"
+                        );
+                    }
                     tracing::info!(
                         previous_default = %prev_default,
                         "switched system default input to silent Hex Microphone while dictating"

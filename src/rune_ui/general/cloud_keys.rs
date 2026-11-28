@@ -40,6 +40,14 @@ impl CloudKeyEditor {
     }
 }
 
+/// Re-reads both providers' key presence from the store, as the window
+/// opens: a key may have changed outside Hex.
+pub(in crate::rune_ui) fn refresh_cloud_key_flags(settings: &mut crate::app_settings::AppSettings) {
+    settings.cloud_stt.assemblyai_has_key =
+        cloud::refresh_api_key_presence(CloudProvider::AssemblyAi);
+    settings.cloud_stt.xai_grok_has_key = cloud::refresh_api_key_presence(CloudProvider::XaiGrok);
+}
+
 pub(super) fn has_key(ui: &Ui, provider: CloudProvider) -> bool {
     // A live window asks the (cached) store, so a key added or removed
     // outside Hex shows here too; macOS keeps the window state while hidden.

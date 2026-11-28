@@ -773,14 +773,7 @@ impl Ui {
             && !crate::linux::paste::wayland_offers("zwp_input_method_manager_v2");
         let mut ui = Self::with(settings, Service::Pending(connect));
         ui.error = error;
-        ui.settings.cloud_stt.assemblyai_has_key =
-            crate::transcription::cloud::refresh_api_key_presence(
-                crate::transcription::cloud::CloudProvider::AssemblyAi,
-            );
-        ui.settings.cloud_stt.xai_grok_has_key =
-            crate::transcription::cloud::refresh_api_key_presence(
-                crate::transcription::cloud::CloudProvider::XaiGrok,
-            );
+        general::refresh_cloud_key_flags(&mut ui.settings);
         #[cfg(target_os = "linux")]
         {
             ui.platform.paste = paste;

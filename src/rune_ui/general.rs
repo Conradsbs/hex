@@ -38,7 +38,7 @@ mod shortcuts;
 #[cfg(target_os = "macos")]
 mod extra_shortcuts;
 
-pub(super) use self::cloud_keys::CloudKeyEditor;
+pub(super) use self::cloud_keys::{CloudKeyEditor, refresh_cloud_key_flags};
 pub(super) use self::page::pane;
 pub(super) use self::shortcuts::shortcut_rows;
 

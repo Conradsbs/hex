@@ -126,6 +126,32 @@ mod platform {
         })
     }
 
+    /// Whether the key is stored, from the item's attributes alone. Reading
+    /// attributes never decrypts the password, so it never raises the
+    /// Keychain access prompt the password read can (after the app's
+    /// signature changes); views that only ask whether a key exists use it.
+    pub(super) fn present(provider: CloudProvider) -> Result<bool, String> {
+        use security_framework::item::{ItemClass, ItemSearchOptions, Limit};
+        const ERR_SEC_ITEM_NOT_FOUND: i32 = -25300;
+        let mut search = ItemSearchOptions::new();
+        search
+            .class(ItemClass::generic_password())
+            .service(service_name())
+            .account(provider.keychain_account())
+            .load_attributes(true)
+            .skip_authenticated_items(true)
+            .limit(Limit::Max(1));
+        match search.search() {
+            Ok(found) => Ok(!found.is_empty()),
+            Err(error) if error.code() == ERR_SEC_ITEM_NOT_FOUND => Ok(false),
+            Err(error) => Err(format!(
+                "could not look up the {} API key in Keychain (code {})",
+                provider.display_name(),
+                error.code()
+            )),
+        }
+    }
+
     pub(super) fn delete(provider: CloudProvider) -> Result<(), String> {
         const ERR_SEC_ITEM_NOT_FOUND: i32 = -25300;
         match delete_generic_password(service_name(), provider.keychain_account()) {
@@ -172,6 +198,10 @@ mod platform {
                 provider.display_name()
             )),
         }
+    }
+
+    pub(super) fn present(provider: CloudProvider) -> Result<bool, String> {
+        get(provider).map(|secret| secret.is_some())
     }
 
     pub(super) fn set(provider: CloudProvider, secret: &SecretString) -> Result<(), String> {
@@ -398,7 +428,7 @@ impl PresenceCache {
     fn present(
         &self,
         provider: CloudProvider,
-        read: impl FnOnce() -> Result<Option<SecretString>, String>,
+        read: impl FnOnce() -> Result<bool, String>,
     ) -> bool {
         self.present_at(provider, self.now_ms(), read)
     }
@@ -407,7 +437,7 @@ impl PresenceCache {
         &self,
         provider: CloudProvider,
         now_ms: u64,
-        read: impl FnOnce() -> Result<Option<SecretString>, String>,
+        read: impl FnOnce() -> Result<bool, String>,
     ) -> bool {
         match self.slot(provider).load(Ordering::Acquire) {
             PRESENT if self.fresh_at(provider, now_ms) => true,
@@ -415,8 +445,7 @@ impl PresenceCache {
             _ => {
                 let generation = self.generation();
                 match read() {
-                    Ok(secret) => {
-                        let present = secret.is_some_and(|secret| !secret.is_empty());
+                    Ok(present) => {
                         self.publish_read(provider, generation, present);
                         present
                     }
@@ -510,7 +539,7 @@ pub fn refresh_api_key_presence(provider: CloudProvider) -> bool {
         return store.has_key(provider);
     }
     PRESENCE.forget(provider);
-    PRESENCE.present(provider, || OsSecretStore.get(provider))
+    PRESENCE.present(provider, || platform::present(provider))
 }
 
 pub fn has_api_key(provider: CloudProvider) -> bool {
@@ -518,7 +547,7 @@ pub fn has_api_key(provider: CloudProvider) -> bool {
     if let Some(store) = TEST_STORE.with(|cell| cell.borrow().clone()) {
         return store.has_key(provider);
     }
-    PRESENCE.present(provider, || OsSecretStore.get(provider))
+    PRESENCE.present(provider, || platform::present(provider))
 }
 
 #[cfg(test)]
@@ -533,7 +562,7 @@ mod presence_tests {
         let reads = Cell::new(0);
         let read = || {
             reads.set(reads.get() + 1);
-            Ok(Some(SecretString::new("k")))
+            Ok(true)
         };
         assert!(cache.present(CloudProvider::XaiGrok, read));
         assert!(cache.present(CloudProvider::XaiGrok, || unreachable!("cached")));
@@ -542,12 +571,12 @@ mod presence_tests {
         cache.after_write(CloudProvider::XaiGrok, false, &Ok(()));
         assert!(!cache.present(CloudProvider::XaiGrok, || unreachable!("cached")));
         // The other provider is separate.
-        assert!(!cache.present(CloudProvider::AssemblyAi, || Ok(None)));
+        assert!(!cache.present(CloudProvider::AssemblyAi, || Ok(false)));
     }
 
     #[test]
     fn a_failed_read_backs_off_and_a_failed_write_is_asked_again() {
-        let key = || Ok(Some(SecretString::new("k")));
+        let key = || Ok(true);
         let cache = PresenceCache::new();
         assert!(!cache.present(CloudProvider::AssemblyAi, || Err("denied".into())));
         // A denied Keychain prompt is not asked again on the next frame.
@@ -581,7 +610,7 @@ mod presence_tests {
         );
         // Past the TTL (the key was deleted in Keychain Access meanwhile).
         let later = read_at + PRESENCE_TTL.as_millis() as u64 + 1;
-        assert!(!cache.present_at(CloudProvider::XaiGrok, later, || Ok(None)));
+        assert!(!cache.present_at(CloudProvider::XaiGrok, later, || Ok(false)));
     }
 
     #[test]
