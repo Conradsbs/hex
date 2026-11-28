@@ -102,6 +102,27 @@ behaviour or poor error surfacing, L = papercut / note.
 | clippy: fix the warnings that failed the -D warnings gate | pre-existing clippy failures in the fork + one from M2 |
 | cloud STT: a failed socket gets no goodbye writes | found during the pass: after a write timeout, the drop still wrote `Terminate`/`audio.done` + a close frame on the dead socket (~10 s more on the engine thread before the batch fallback) |
 
+| i18n: translate the fork's cloud STT and mic-mute strings | pre-existing: `every_translated_string_has_every_language` failed on the base |
+| review fixes (pass 1) | see Review below |
+
+### Review
+
+Pass 1 (gpt-6.2-sol, high, read-only) found 9 issues; 8 fixed in
+`review fixes: …`:
+
+1. Accepted: success now needs `Termination` / `transcript.done`.
+2. Accepted: a non-empty `transcript.done` wins (my tail-only guard was
+   speculative and contradicted the docs).
+3. Accepted: quit restore moved into the drain, off the `_exit` watchdog.
+4. Accepted: `speech_final` replaces its chunks; chunk merging uses `start`.
+5. Accepted: liveness checked under the HAL lock.
+6. Accepted: unreadable default input keeps the token.
+7. Rejected: finalize can overshoot its deadline by a trickling read. Each
+   read is bounded (200 ms), each write (5 s), and the engine's job deadline
+   backs it; an absolute socket deadline needs a cancellable socket wrapper.
+8. Accepted: clone failure fails the connect; connect helpers capped at 3.
+9. Accepted: reads stamped with a write generation.
+
 ### Proof
 
 - New event-merging tests (`src/transcription/cloud/event_tests.rs`) replay
