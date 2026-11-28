@@ -150,16 +150,29 @@ pub fn init_process_logging(shutdown: &'static AtomicBool) -> Result<PathBuf> {
     let log_dir = logs_dir()?;
     create_private_dir(&log_dir)?;
     let process_log = open_private_append(&log_dir.join("process.log"))?;
-    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("hex=info"));
     tracing_subscriber::fmt()
-        .with_env_filter(filter)
+        .with_env_filter(process_log_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env().ok(),
+        ))
         .with_writer(std::io::stderr.and(Mutex::new(process_log)))
         .init();
     log_panics();
     crate::desktop::log_trim::start(&log_dir);
     ctrlc::set_handler(|| shutdown.store(true, Ordering::Relaxed))?;
     Ok(log_dir)
+}
+
+/// `RUST_LOG`'s filter (else `hex=info`), never letting tungstenite's
+/// handshake trace through: it logs the whole upgrade request, cloud API
+/// key in its `Authorization` header included, and `process.log` is kept.
+fn process_log_filter(
+    from_env: Option<tracing_subscriber::EnvFilter>,
+) -> tracing_subscriber::EnvFilter {
+    let filter = from_env.unwrap_or_else(|| tracing_subscriber::EnvFilter::new("hex=info"));
+    match "tungstenite::handshake=debug".parse() {
+        Ok(directive) => filter.add_directive(directive),
+        Err(_) => filter,
+    }
 }
 
 /// Records every panic in `process.log` before the installed report runs.
@@ -357,5 +370,44 @@ mod tests {
             user_config_dir_in(home, true),
             home.join(".config").join("hex-test")
         );
+    }
+
+    #[test]
+    fn the_process_log_never_carries_the_websocket_handshake_request() {
+        use std::io::Write as _;
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Clone, Default)]
+        struct Captured(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Captured {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        // Even with everything at trace, as a debugging RUST_LOG would ask.
+        let captured = Captured::default();
+        let writer = captured.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_env_filter(super::process_log_filter(Some(
+                tracing_subscriber::EnvFilter::new("trace"),
+            )))
+            .with_writer(move || writer.clone())
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::trace!(
+                target: "tungstenite::handshake::client",
+                "Request: \"GET /v1/stt HTTP/1.1\\r\\nauthorization: Bearer sk-sentinel-key\""
+            );
+            tracing::trace!(target: "hex", "still traced");
+        });
+        let _ = std::io::stdout().flush();
+        let log = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+        assert!(!log.contains("sk-sentinel-key"), "{log}");
+        assert!(log.contains("still traced"), "{log}");
     }
 }

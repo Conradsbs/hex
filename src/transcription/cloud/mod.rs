@@ -27,7 +27,9 @@ use crate::transcription::transcript::{TimestampLevel, Transcript};
 
 #[cfg(test)]
 pub use secrets::SecretStore;
-pub use secrets::{SecretString, delete_api_key, get_api_key, has_api_key, set_api_key};
+pub use secrets::{
+    SecretString, delete_api_key, get_api_key, has_api_key, refresh_api_key_presence, set_api_key,
+};
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

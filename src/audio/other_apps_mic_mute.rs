@@ -126,6 +126,21 @@ static LIVE_TOKENS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 /// otherwise release and then re-take it.
 static HAL_CHANGES: Mutex<()> = Mutex::new(());
 
+/// Token paths whose quit restore ran (under `HAL_CHANGES`): no guard for
+/// them engages afterwards. Keyed by path like `LIVE_TOKENS`, so tests stay
+/// independent; the app has one path.
+static QUIT_TOKENS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+fn quitting(path: Option<&Path>) -> bool {
+    path.is_some_and(|path| {
+        QUIT_TOKENS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(|quit| quit == path)
+    })
+}
+
 fn hal_changes() -> MutexGuard<'static, ()> {
     HAL_CHANGES.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -170,6 +185,9 @@ impl<H: MicMuteHal> OtherAppsMicGuard<H> {
             return idle(hal, token_path);
         }
         let _changes = hal_changes();
+        if quitting(token_path.as_deref()) {
+            return idle(hal, token_path);
+        }
 
         if let Some(path) = token_path.as_deref() {
             if is_live(path) {
@@ -213,8 +231,18 @@ impl<H: MicMuteHal> OtherAppsMicGuard<H> {
                 // CoreAudio releases a dead process's hog mode itself, so a
                 // missing token only costs the log line, not the microphone.
                 let _ = write_token(token_path.as_deref(), &token);
-                match hal.set_hog_mode(&hardware_uid, self_pid) {
-                    Ok(()) if hal.get_hog_mode(&hardware_uid) == Some(self_pid) => {
+                let set = hal.set_hog_mode(&hardware_uid, self_pid);
+                // A claim whose owner can't be read back may still have
+                // succeeded: stay armed (token and guard) so the release
+                // checks again, rather than leaving the device hogged.
+                let owner = set.as_ref().ok().map(|()| hal.get_hog_mode(&hardware_uid));
+                let held = match owner {
+                    Some(Some(pid)) => pid == self_pid,
+                    Some(None) => hal.device_exists(&hardware_uid),
+                    None => false,
+                };
+                match set {
+                    Ok(()) if held => {
                         tracing::info!(
                             device_uid = %hardware_uid,
                             "claimed hog mode on hardware input to mute other apps while dictating"
@@ -362,7 +390,8 @@ fn release_hog<H: MicMuteHal>(hal: &mut H, device_uid: &str, previous_pid: i32) 
                     Some(pid) if pid == self_pid => {
                         Err("the device still reports Hex as the hog mode owner".into())
                     }
-                    _ => Ok(()),
+                    Some(_) => Ok(()),
+                    None => Err("the device's hog mode owner could not be read back".into()),
                 }
             });
             match released {
@@ -375,6 +404,16 @@ fn release_hog<H: MicMuteHal>(hal: &mut H, device_uid: &str, previous_pid: i32) 
                     false
                 }
             }
+        }
+        // The owner can't be read but the device is there: nothing proves
+        // Hex let go, and writing the toggle blind could take hog mode.
+        // Keep the token; a later check reads again.
+        None if hal.device_exists(device_uid) => {
+            tracing::warn!(
+                device_uid,
+                "could not read the hog mode owner to release it"
+            );
+            false
         }
         // Already free, owned by another process, or the device is gone:
         // there is nothing of Hex's to give back.
@@ -440,6 +479,7 @@ fn restore_default_input<H: MicMuteHal>(hal: &mut H, previous_default_uid: &str)
 /// that crashed or was force-killed mid-dictation, or by a restore that
 /// failed earlier. Removes the token once restored (or no longer needed); on
 /// failure keeps it so a later call retries.
+#[cfg(test)]
 pub(crate) fn restore_from_token<H: MicMuteHal>(hal: &mut H, token_path: &Path) -> bool {
     let _changes = hal_changes();
     restore_from_token_locked(hal, token_path)
@@ -480,14 +520,18 @@ pub(crate) fn recover_stale<H: MicMuteHal>(hal: &mut H, token_path: &Path) -> bo
     restore_from_token_locked(hal, token_path)
 }
 
-/// Undoes a default-input swap at the end of an orderly quit, whether or
-/// not its guard got to drop: it runs after the workers were joined (or
-/// gave up on), still inside the quit's drain, so the hard `_exit` watchdog
-/// stays independent of CoreAudio. Hog mode is left to CoreAudio, which
+/// Undoes a default-input swap when an orderly quit begins, whether or not
+/// its guard gets to drop, and fences off any new engagement. It runs inside
+/// the quit's drain, ahead of the joins that could stall, so the hard `_exit`
+/// watchdog stays independent of CoreAudio. Hog mode is left to CoreAudio, which
 /// releases it when the process exits. A token it can't act on stays for
 /// the next launch.
 pub(crate) fn restore_before_exit<H: MicMuteHal>(hal: &mut H, token_path: &Path) {
     let _changes = hal_changes();
+    QUIT_TOKENS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(token_path.to_path_buf());
     if let Some(RestoreToken::DefaultInputSwap {
         previous_default_uid,
         ..
@@ -1463,6 +1507,93 @@ mod tests {
         state.lock().unwrap().default_input = None;
         drop(guard);
         assert!(token_path.exists(), "the only recovery record survives");
+        let _ = fs::remove_dir_all(token_path.parent().unwrap());
+    }
+
+    #[test]
+    fn no_guard_engages_once_quitting_restored() {
+        // A dictation that starts while Hex quits must not swap the default
+        // input after the quit already restored it.
+        let token_path = temp_token_path("quit-fence");
+        let (hal, state) = MockHal::new(MockState {
+            self_pid: 4242,
+            hardware_uid: Some("RealMic".into()),
+            hog_modes: HashMap::new(),
+            default_input: Some("RealMic".into()),
+            devices: vec!["RealMic".into(), HEX_MICROPHONE_UID.into()],
+            ..Default::default()
+        });
+        let mut quitting_hal = hal.clone();
+        restore_before_exit(&mut quitting_hal, &token_path);
+        let late = OtherAppsMicGuard::start(hal, Some(token_path.clone()), true);
+        assert_eq!(late.engaged(), &EngagedStrategy::None);
+        assert_eq!(
+            state.lock().unwrap().default_input.as_deref(),
+            Some("RealMic")
+        );
+        drop(late);
+        let _ = fs::remove_dir_all(token_path.parent().unwrap());
+    }
+
+    #[test]
+    fn an_unreadable_hog_owner_keeps_cleanup_armed() {
+        // The claim succeeded but the owner can't be read back, and then
+        // can't be read at the release either: the token stays so a later
+        // check (next dictation, launch) can give hog mode back.
+        let token_path = temp_token_path("hog-unreadable");
+        let (hal, state) = MockHal::new(MockState {
+            self_pid: 4242,
+            hardware_uid: Some("USB-Mic-UID".into()),
+            hog_modes: HashMap::from([("USB-Mic-UID".into(), Some(-1))]),
+            devices: vec!["USB-Mic-UID".into()],
+            ..Default::default()
+        });
+        let guard = OtherAppsMicGuard::start(hal.clone(), Some(token_path.clone()), true);
+        assert!(matches!(guard.engaged(), EngagedStrategy::HogMode { .. }));
+        // Reads start failing (the mock reports no owner) while Hex holds it.
+        let held = state
+            .lock()
+            .unwrap()
+            .hog_modes
+            .insert("USB-Mic-UID".into(), None);
+        assert_eq!(held, Some(Some(4242)));
+        drop(guard);
+        assert!(token_path.exists(), "an unproven release keeps its token");
+
+        // Reads work again: the next check releases Hex's hog mode.
+        state
+            .lock()
+            .unwrap()
+            .hog_modes
+            .insert("USB-Mic-UID".into(), Some(4242));
+        let mut later = hal;
+        assert!(recover_stale(&mut later, &token_path));
+        assert_eq!(
+            state.lock().unwrap().hog_modes.get("USB-Mic-UID"),
+            Some(&Some(-1))
+        );
+        assert!(!token_path.exists());
+        let _ = fs::remove_dir_all(token_path.parent().unwrap());
+    }
+
+    #[test]
+    fn a_hog_token_for_an_unplugged_device_is_cleared() {
+        let token_path = temp_token_path("hog-unplugged");
+        let (hal, state) = MockHal::new(MockState {
+            self_pid: 4242,
+            hardware_uid: Some("USB-Mic-UID".into()),
+            hog_modes: HashMap::from([("USB-Mic-UID".into(), Some(-1))]),
+            devices: vec!["USB-Mic-UID".into()],
+            ..Default::default()
+        });
+        let guard = OtherAppsMicGuard::start(hal, Some(token_path.clone()), true);
+        {
+            let mut st = state.lock().unwrap();
+            st.devices.clear();
+            st.hog_modes.remove("USB-Mic-UID");
+        }
+        drop(guard);
+        assert!(!token_path.exists());
         let _ = fs::remove_dir_all(token_path.parent().unwrap());
     }
 }

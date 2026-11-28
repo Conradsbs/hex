@@ -402,6 +402,10 @@ impl PresenceCache {
         }
     }
 
+    fn forget(&self, provider: CloudProvider) {
+        self.slot(provider).store(UNKNOWN, Ordering::Release);
+    }
+
     fn after_write(&self, provider: CloudProvider, present: bool, result: &Result<(), String>) {
         let _publish = self.lock();
         self.writes.fetch_add(1, Ordering::AcqRel);
@@ -454,6 +458,17 @@ pub fn delete_api_key(provider: CloudProvider) -> Result<(), String> {
     let result = OsSecretStore.delete(provider);
     PRESENCE.after_write(provider, false, &result);
     result
+}
+
+/// Asks the store again, for when a key may have changed outside this
+/// process (Keychain Access, another Hex): Settings calls it as it opens.
+pub fn refresh_api_key_presence(provider: CloudProvider) -> bool {
+    #[cfg(test)]
+    if let Some(store) = TEST_STORE.with(|cell| cell.borrow().clone()) {
+        return store.has_key(provider);
+    }
+    PRESENCE.forget(provider);
+    PRESENCE.present(provider, || OsSecretStore.get(provider))
 }
 
 pub fn has_api_key(provider: CloudProvider) -> bool {
