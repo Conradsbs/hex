@@ -106,6 +106,7 @@ behaviour or poor error surfacing, L = papercut / note.
 | review fixes (pass 1) | see Review below |
 | review pass 2 | see Review below |
 | review pass 3 | see Review below |
+| review pass 4 | see Review below |
 
 ### Review
 
@@ -136,6 +137,11 @@ records in `process.log`; stand-in default input from any real input when
 both the previous default and the capture mic are gone; an earlier process's
 hog token never blocks muting; key presence expires after 30 s (instead of a
 window-shown hook); quit restore after the staged update swap.
+
+Pass 4 found 4: accepted 1 (macOS dead code in the fork's cloud
+transcriber), 3 (key rows read live presence), 4 (test-only connect cap);
+accepted 2 in part (denied reads back off for the TTL; kept on the calling
+thread, since an allowed read takes milliseconds at most every 30 s).
 
 ### Proof
 
