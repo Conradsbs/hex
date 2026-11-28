@@ -94,11 +94,8 @@ impl AssemblyAiStream {
         let url = streaming_url(ws_base);
         let key = api_key.expose();
         // AssemblyAI v3 requires `Authorization: <API_KEY>` with NO Bearer prefix.
-        let transport = TungsteniteTransport::connect(
-            &url,
-            &[("Authorization", key)],
-            vec![key.to_owned()],
-        )?;
+        let transport =
+            TungsteniteTransport::connect(&url, &[("Authorization", key)], vec![key.to_owned()])?;
         Self::from_transport(Box::new(transport), key.to_owned())
     }
 
@@ -384,10 +381,7 @@ pub fn transcribe_batch(
             )
         })?;
     let status = upload_resp.status().as_u16();
-    let upload_body = upload_resp
-        .body_mut()
-        .read_to_string()
-        .unwrap_or_default();
+    let upload_body = upload_resp.body_mut().read_to_string().unwrap_or_default();
     if !(200..300).contains(&status) {
         return Err(redact_secrets(
             &format!("AssemblyAI upload returned HTTP {status}: {upload_body}"),
@@ -429,10 +423,7 @@ pub fn transcribe_batch(
             )
         })?;
     let create_status = create_resp.status().as_u16();
-    let create_body = create_resp
-        .body_mut()
-        .read_to_string()
-        .unwrap_or_default();
+    let create_body = create_resp.body_mut().read_to_string().unwrap_or_default();
     if !(200..300).contains(&create_status) {
         return Err(redact_secrets(
             &format!("AssemblyAI transcript request returned HTTP {create_status}: {create_body}"),
@@ -449,15 +440,18 @@ pub fn transcribe_batch(
         #[serde(default)]
         error: Option<String>,
     }
-    let mut current: TranscriptResponse =
-        serde_json::from_str(&create_body).map_err(|error| {
-            redact_secrets(
-                &format!("AssemblyAI transcript response invalid: {error}"),
-                &[key],
-            )
-        })?;
+    let mut current: TranscriptResponse = serde_json::from_str(&create_body).map_err(|error| {
+        redact_secrets(
+            &format!("AssemblyAI transcript response invalid: {error}"),
+            &[key],
+        )
+    })?;
 
-    let poll_url = format!("{}/transcript/{}", rest_base.trim_end_matches('/'), current.id);
+    let poll_url = format!(
+        "{}/transcript/{}",
+        rest_base.trim_end_matches('/'),
+        current.id
+    );
     let deadline = Instant::now() + REST_POLL_DEADLINE;
     while matches!(current.status.as_str(), "queued" | "processing") {
         if Instant::now() >= deadline {

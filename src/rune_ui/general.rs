@@ -142,10 +142,14 @@ pub(super) fn basics(ui: &Ui, p: Paint, layer: &mut Vec<El>) -> Option<El> {
     };
     let (description, control) = match (model.runtime.cloud_provider(), missing_model(ui), checking)
     {
-        (Some(provider), Some(_), _) => (Some((provider.missing_key_error(), p.danger())), picker_button),
-        (Some(provider), None, _) if !cloud_keys::has_key(ui, provider) && !ui.live() => {
-            (Some((provider.missing_key_error(), p.danger())), picker_button)
-        }
+        (Some(provider), Some(_), _) => (
+            Some((provider.missing_key_error(), p.danger())),
+            picker_button,
+        ),
+        (Some(provider), None, _) if !cloud_keys::has_key(ui, provider) && !ui.live() => (
+            Some((provider.missing_key_error(), p.danger())),
+            picker_button,
+        ),
         (_, Some(_), Some(label)) => (Some((label.to_string(), p.muted())), picker_button),
         // Hex can't listen without the selected model: say so, with the
         // download's progress, or Download and Add model file… when none

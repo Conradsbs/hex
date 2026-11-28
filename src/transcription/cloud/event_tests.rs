@@ -80,11 +80,15 @@ fn xai_done(text_: &str) -> WsIncoming {
 
 /// Runs a whole xAI session: `during` while dictating, `after_end` once
 /// `audio.done` went out.
-fn xai_session(during: Vec<WsIncoming>, after_end: Vec<WsIncoming>) -> (XaiGrokStream, Result<String, String>) {
+fn xai_session(
+    during: Vec<WsIncoming>,
+    after_end: Vec<WsIncoming>,
+) -> (XaiGrokStream, Result<String, String>) {
     let mut before = vec![text(CREATED)];
     before.extend(during);
-    let mut stream = XaiGrokStream::from_transport(scripted(before, after_end), "xai-secret".into())
-        .expect("transcript.created arrives");
+    let mut stream =
+        XaiGrokStream::from_transport(scripted(before, after_end), "xai-secret".into())
+            .expect("transcript.created arrives");
     // A pause in speech: the engine polls with an empty feed.
     let fed = stream.feed(&[]);
     let result = fed.and_then(|()| stream.finalize());
@@ -108,7 +112,12 @@ fn xai_chunk_final_restated_by_speech_final_pastes_once() {
 fn xai_segment_chunk_finals_are_replaced_by_the_stitched_utterance() {
     let (_, result) = xai_session(
         vec![
-            xai_partial("Go on like smarty, RBX's YouTube channel.", true, false, 0.0),
+            xai_partial(
+                "Go on like smarty, RBX's YouTube channel.",
+                true,
+                false,
+                0.0,
+            ),
             xai_partial("Find like some videos.", true, false, 3.0),
             xai_partial(
                 "Go on like smarty, RBX's YouTube channel. Find like some videos. So like, try your best.",
@@ -132,7 +141,12 @@ fn xai_cumulative_chunk_finals_without_speech_final_do_not_repeat() {
     let (stream, result) = xai_session(
         vec![
             xai_partial("Okay, let's test this.", true, false, 0.0),
-            xai_partial("Okay, let's test this. This is beautiful.", true, false, 0.0),
+            xai_partial(
+                "Okay, let's test this. This is beautiful.",
+                true,
+                false,
+                0.0,
+            ),
         ],
         vec![text(r#"{"type":"transcript.done","duration":5.0}"#)],
     );
@@ -239,7 +253,9 @@ fn xai_close_before_audio_done_fails_with_the_close_reason() {
             vec![
                 text(CREATED),
                 xai_partial("We were saying", true, false, 0.0),
-                closed(Some("the server closed the stream (code 1008: session expired)")),
+                closed(Some(
+                    "the server closed the stream (code 1008: session expired)",
+                )),
             ],
             vec![],
         ),
@@ -319,7 +335,9 @@ fn xai_interim_text_is_tentative_and_chunk_finals_are_stable() {
 fn xai_error_before_created_fails_the_connect() {
     let result = XaiGrokStream::from_transport(
         scripted(
-            vec![text(r#"{"type":"error","message":"invalid api key xai-secret"}"#)],
+            vec![text(
+                r#"{"type":"error","message":"invalid api key xai-secret"}"#,
+            )],
             vec![],
         ),
         "xai-secret".into(),
@@ -331,7 +349,8 @@ fn xai_error_before_created_fails_the_connect() {
 
 // ---------------------------------------------------------------- AssemblyAI
 
-const BEGIN: &str = r#"{"type":"Begin","id":"de5d9927-73a6-4be8-b52d-b4c07be37e6b","expires_at":1759796682}"#;
+const BEGIN: &str =
+    r#"{"type":"Begin","id":"de5d9927-73a6-4be8-b52d-b4c07be37e6b","expires_at":1759796682}"#;
 
 fn turn(order: u64, transcript: &str, end_of_turn: bool, formatted: bool) -> WsIncoming {
     text(&format!(
@@ -433,7 +452,9 @@ fn assemblyai_close_mid_dictation_fails_with_its_code() {
             vec![
                 text(BEGIN),
                 turn(0, "We were in the middle of", false, false),
-                closed(Some("the server closed the stream (code 3005: Session expired)")),
+                closed(Some(
+                    "the server closed the stream (code 3005: Session expired)",
+                )),
             ],
             vec![],
         ),
@@ -474,10 +495,8 @@ fn assemblyai_missing_termination_with_an_open_turn_fails() {
 
 #[test]
 fn assemblyai_missing_termination_after_every_turn_ended_is_complete() {
-    let (_, result) = assemblyai_session(
-        vec![turn(0, "All said.", true, true)],
-        vec![closed(None)],
-    );
+    let (_, result) =
+        assemblyai_session(vec![turn(0, "All said.", true, true)], vec![closed(None)]);
     assert_eq!(result.unwrap(), "All said.");
 }
 
@@ -485,7 +504,9 @@ fn assemblyai_missing_termination_after_every_turn_ended_is_complete() {
 fn assemblyai_error_event_as_first_message_fails_the_connect() {
     let result = AssemblyAiStream::from_transport(
         scripted(
-            vec![text(r#"{"type":"Error","error":"Invalid API key aai-secret"}"#)],
+            vec![text(
+                r#"{"type":"Error","error":"Invalid API key aai-secret"}"#,
+            )],
             vec![],
         ),
         "aai-secret".into(),

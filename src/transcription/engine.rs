@@ -821,11 +821,10 @@ impl TranscriptionEngine {
                 reply,
             }))
             .map_err(|_| eyre!("transcription engine stopped"))?;
-        let stream_finish = if self
-            .held_selection()
-            .is_some_and(|s| s.model.is_cloud())
-        {
-            self.deadlines.stream_finish.max(CLOUD_STREAM_FINISH_DEADLINE)
+        let stream_finish = if self.held_selection().is_some_and(|s| s.model.is_cloud()) {
+            self.deadlines
+                .stream_finish
+                .max(CLOUD_STREAM_FINISH_DEADLINE)
         } else {
             self.deadlines.stream_finish
         };

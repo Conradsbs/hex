@@ -64,7 +64,9 @@ impl Drop for ScopedTestStore {
     }
 }
 
-fn read_http_request(stream: &mut std::net::TcpStream) -> (String, String, HashMap<String, String>, Vec<u8>) {
+fn read_http_request(
+    stream: &mut std::net::TcpStream,
+) -> (String, String, HashMap<String, String>, Vec<u8>) {
     let mut reader = BufReader::new(stream.try_clone().unwrap());
     let mut request_line = String::new();
     reader.read_line(&mut request_line).unwrap();
@@ -142,10 +144,8 @@ fn assemblyai_ws_streams_raw_pcm_and_handles_events() {
         )
         .unwrap();
 
-        ws.send(Message::Text(
-            r#"{"type":"Begin","id":"sess-1"}"#.into(),
-        ))
-        .unwrap();
+        ws.send(Message::Text(r#"{"type":"Begin","id":"sess-1"}"#.into()))
+            .unwrap();
 
         let mut binary_seen = 0usize;
         while let Ok(msg) = ws.read() {
@@ -233,7 +233,10 @@ fn assemblyai_ws_streams_raw_pcm_and_handles_events() {
 
     // Verify exact v3 URL query params & raw Authorization header (NO Bearer prefix!).
     let uri = captured_uri.lock().unwrap().clone();
-    assert!(uri.contains("speech_model=assemblyai-stt-3-7-realtime"), "uri={uri}");
+    assert!(
+        uri.contains("speech_model=assemblyai-stt-3-7-realtime"),
+        "uri={uri}"
+    );
     assert!(uri.contains("sample_rate=16000"), "uri={uri}");
     assert!(uri.contains("encoding=pcm_s16le"), "uri={uri}");
     assert_eq!(*captured_auth.lock().unwrap(), fake_key);
@@ -368,10 +371,7 @@ fn xai_grok_ws_waits_for_transcript_created_before_sending_audio() {
     assert!(uri.contains("encoding=pcm"), "uri={uri}");
     assert!(uri.contains("sample_rate=16000"), "uri={uri}");
     assert!(uri.contains("interim_results=true"), "uri={uri}");
-    assert_eq!(
-        *captured_auth.lock().unwrap(),
-        format!("Bearer {fake_key}")
-    );
+    assert_eq!(*captured_auth.lock().unwrap(), format!("Bearer {fake_key}"));
 }
 
 #[test]
@@ -386,7 +386,10 @@ fn assemblyai_rest_batch_fallback_uploads_and_polls() {
         let (method, path, headers, body) = read_http_request(&mut s1);
         assert_eq!(method, "POST");
         assert_eq!(path, "/v2/upload");
-        assert_eq!(headers.get("authorization").map(String::as_str), Some(fake_key));
+        assert_eq!(
+            headers.get("authorization").map(String::as_str),
+            Some(fake_key)
+        );
         assert!(body.starts_with(b"RIFF"), "expected WAV upload");
         write_http_response(
             &mut s1,
@@ -399,7 +402,10 @@ fn assemblyai_rest_batch_fallback_uploads_and_polls() {
         let (method, path, headers, body) = read_http_request(&mut s2);
         assert_eq!(method, "POST");
         assert_eq!(path, "/v2/transcript");
-        assert_eq!(headers.get("authorization").map(String::as_str), Some(fake_key));
+        assert_eq!(
+            headers.get("authorization").map(String::as_str),
+            Some(fake_key)
+        );
         let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(json["audio_url"], "https://cdn.example/audio.wav");
         write_http_response(&mut s2, "200 OK", r#"{"id":"tr-42","status":"queued"}"#);
@@ -409,7 +415,10 @@ fn assemblyai_rest_batch_fallback_uploads_and_polls() {
         let (method, path, headers, _) = read_http_request(&mut s3);
         assert_eq!(method, "GET");
         assert_eq!(path, "/v2/transcript/tr-42");
-        assert_eq!(headers.get("authorization").map(String::as_str), Some(fake_key));
+        assert_eq!(
+            headers.get("authorization").map(String::as_str),
+            Some(fake_key)
+        );
         write_http_response(
             &mut s3,
             "200 OK",
@@ -538,7 +547,11 @@ fn secret_store_permissions_and_settings_json_never_contain_raw_keys() {
         .unwrap();
 
     assert_eq!(
-        store.get(CloudProvider::AssemblyAi).unwrap().unwrap().expose(),
+        store
+            .get(CloudProvider::AssemblyAi)
+            .unwrap()
+            .unwrap()
+            .expose(),
         fake_aai
     );
     assert_eq!(
@@ -627,7 +640,10 @@ fn server_error_event_redacts_secret_in_returned_error() {
     server.join().unwrap();
 
     assert!(!err.contains(fake_key), "error leaked API key: {err}");
-    assert!(err.contains("[REDACTED]"), "expected redaction marker: {err}");
+    assert!(
+        err.contains("[REDACTED]"),
+        "expected redaction marker: {err}"
+    );
 }
 
 #[cfg(any(target_os = "linux", target_os = "windows"))]

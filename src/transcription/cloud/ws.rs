@@ -72,7 +72,10 @@ impl TungsteniteTransport {
         timeout: Duration,
     ) -> Result<Self, String> {
         let mut request = url.into_client_request().map_err(|error| {
-            redact_with(&format!("invalid WebSocket URL: {error}"), &secrets_to_redact)
+            redact_with(
+                &format!("invalid WebSocket URL: {error}"),
+                &secrets_to_redact,
+            )
         })?;
         for &(name, value) in headers {
             let header_name = HeaderName::from_bytes(name.as_bytes()).map_err(|error| {
@@ -160,17 +163,17 @@ impl TungsteniteTransport {
                 // the server isn't left waiting for the handshake to end.
                 let _ = self.socket.flush();
                 Ok(Some(WsIncoming::Closed(
-                frame
-                    .filter(|frame| frame.code != CloseCode::Normal)
-                    .map(|frame| {
-                        let code = u16::from(frame.code);
-                        let reason = frame.reason.trim();
-                        self.redact(&if reason.is_empty() {
-                            format!("the server closed the stream (code {code})")
-                        } else {
-                            format!("the server closed the stream (code {code}: {reason})")
-                        })
-                    }),
+                    frame
+                        .filter(|frame| frame.code != CloseCode::Normal)
+                        .map(|frame| {
+                            let code = u16::from(frame.code);
+                            let reason = frame.reason.trim();
+                            self.redact(&if reason.is_empty() {
+                                format!("the server closed the stream (code {code})")
+                            } else {
+                                format!("the server closed the stream (code {code}: {reason})")
+                            })
+                        }),
                 )))
             }
             Ok(Message::Ping(payload)) => {
@@ -240,7 +243,10 @@ impl CloudWsTransport for TungsteniteTransport {
 /// timeouts, because tungstenite panics if a read times out mid-handshake.
 /// When the deadline passes, the socket is shut down, which fails the
 /// helper's blocked read so it ends on its own.
-fn open_bounded(request: tungstenite::handshake::client::Request, timeout: Duration) -> Result<Socket, String> {
+fn open_bounded(
+    request: tungstenite::handshake::client::Request,
+    timeout: Duration,
+) -> Result<Socket, String> {
     let deadline = Instant::now() + timeout;
     let uri = request.uri().clone();
     let host = uri
@@ -251,7 +257,11 @@ fn open_bounded(request: tungstenite::handshake::client::Request, timeout: Durat
         .to_owned();
     let port = uri
         .port_u16()
-        .unwrap_or(if uri.scheme_str() == Some("wss") { 443 } else { 80 });
+        .unwrap_or(if uri.scheme_str() == Some("wss") {
+            443
+        } else {
+            80
+        });
     // The helper parks a clone of the socket here so the caller can shut it
     // down; `None` after the caller gave up tells a late helper to stop.
     let abandon: Arc<Mutex<Option<Option<TcpStream>>>> = Arc::new(Mutex::new(Some(None)));

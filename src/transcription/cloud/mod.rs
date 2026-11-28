@@ -119,8 +119,12 @@ impl CloudTranscriber {
         selection: &TranscriptionSelection,
         endpoints: CloudEndpoints,
     ) -> Result<Self> {
-        let provider = CloudProvider::from_model(selection.model)
-            .ok_or_else(|| eyre!("{} is not a cloud transcription model", selection.model.as_str()))?;
+        let provider = CloudProvider::from_model(selection.model).ok_or_else(|| {
+            eyre!(
+                "{} is not a cloud transcription model",
+                selection.model.as_str()
+            )
+        })?;
         // Fail fast before opening any network connection if no key is stored.
         let _ = require_api_key(provider).map_err(|e| eyre!(e))?;
         let backend = SpeechBackend {
@@ -144,8 +148,12 @@ impl CloudTranscriber {
         endpoints: CloudEndpoints,
         store: std::sync::Arc<dyn SecretStore>,
     ) -> Result<Self> {
-        let provider = CloudProvider::from_model(selection.model)
-            .ok_or_else(|| eyre!("{} is not a cloud transcription model", selection.model.as_str()))?;
+        let provider = CloudProvider::from_model(selection.model).ok_or_else(|| {
+            eyre!(
+                "{} is not a cloud transcription model",
+                selection.model.as_str()
+            )
+        })?;
         let _ = require_api_key_from(provider, store.as_ref()).map_err(|e| eyre!(e))?;
         let backend = SpeechBackend {
             kind: "cloud".to_owned(),
@@ -203,7 +211,8 @@ impl CloudTranscriber {
             .then_some(self.selection.language.as_str());
         match self.provider {
             CloudProvider::AssemblyAi => {
-                let stream = assemblyai::AssemblyAiStream::connect(&self.endpoints.assemblyai_ws, &key)?;
+                let stream =
+                    assemblyai::AssemblyAiStream::connect(&self.endpoints.assemblyai_ws, &key)?;
                 Ok(CloudStream::AssemblyAi(stream))
             }
             CloudProvider::XaiGrok => {
@@ -316,8 +325,8 @@ pub fn encode_wav_16k_mono(samples: &[f32]) -> Result<Vec<u8>, String> {
     };
     let mut cursor = Cursor::new(Vec::with_capacity(44 + samples.len() * 2));
     {
-        let mut writer =
-            hound::WavWriter::new(&mut cursor, spec).map_err(|e| format!("WAV encode failed: {e}"))?;
+        let mut writer = hound::WavWriter::new(&mut cursor, spec)
+            .map_err(|e| format!("WAV encode failed: {e}"))?;
         for &sample in samples {
             let clamped = if sample.is_finite() {
                 sample.clamp(-1.0, 1.0)

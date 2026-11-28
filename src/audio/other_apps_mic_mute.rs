@@ -475,8 +475,7 @@ mod macos_hal {
         AudioObjectGetPropertyData, AudioObjectIsPropertySettable, AudioObjectPropertyAddress,
         AudioObjectSetPropertyData, kAudioDevicePropertyDeviceUID, kAudioDevicePropertyHogMode,
         kAudioHardwarePropertyDefaultInputDevice, kAudioHardwarePropertyTranslateUIDToDevice,
-        kAudioObjectPropertyElementMain, kAudioObjectPropertyScopeGlobal,
-        kAudioObjectSystemObject,
+        kAudioObjectPropertyElementMain, kAudioObjectPropertyScopeGlobal, kAudioObjectSystemObject,
     };
     use objc2_core_foundation::{CFRetained, CFString};
 
@@ -799,10 +798,7 @@ mod tests {
             hardware_uid: Some("BuiltInMicrophoneDevice".into()),
             hog_modes: HashMap::from([("BuiltInMicrophoneDevice".into(), Some(-1))]),
             default_input: Some("BuiltInMicrophoneDevice".into()),
-            devices: vec![
-                "BuiltInMicrophoneDevice".into(),
-                HEX_MICROPHONE_UID.into(),
-            ],
+            devices: vec!["BuiltInMicrophoneDevice".into(), HEX_MICROPHONE_UID.into()],
             ..Default::default()
         });
 
@@ -839,7 +835,10 @@ mod tests {
             state.lock().unwrap().hog_modes.get("USB-Mic-UID"),
             Some(&Some(4242))
         );
-        assert!(token_path.exists(), "restore token must exist while engaged");
+        assert!(
+            token_path.exists(),
+            "restore token must exist while engaged"
+        );
 
         // Drop simulates end of dictation or cancellation.
         drop(guard);
@@ -960,7 +959,10 @@ mod tests {
         // Second relaunch: HAL succeeds — default input restored and token cleared.
         state.lock().unwrap().fail_default_set = false;
         assert!(restore_from_token(&mut launch_hal, &token_path));
-        assert_eq!(state.lock().unwrap().default_input.as_deref(), Some("RealMic"));
+        assert_eq!(
+            state.lock().unwrap().default_input.as_deref(),
+            Some("RealMic")
+        );
         assert!(!token_path.exists());
         let _ = fs::remove_dir_all(token_path.parent().unwrap());
     }

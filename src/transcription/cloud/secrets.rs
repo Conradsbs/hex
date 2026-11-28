@@ -109,14 +109,18 @@ mod platform {
         if trimmed.is_empty() {
             return delete(provider);
         }
-        set_generic_password(service_name(), provider.keychain_account(), trimmed.as_bytes())
-            .map_err(|error| {
-                format!(
-                    "could not save {} API key to Keychain (code {})",
-                    provider.display_name(),
-                    error.code()
-                )
-            })
+        set_generic_password(
+            service_name(),
+            provider.keychain_account(),
+            trimmed.as_bytes(),
+        )
+        .map_err(|error| {
+            format!(
+                "could not save {} API key to Keychain (code {})",
+                provider.display_name(),
+                error.code()
+            )
+        })
     }
 
     pub(super) fn delete(provider: CloudProvider) -> Result<(), String> {
@@ -241,7 +245,8 @@ impl DirSecretStore {
     }
 
     pub fn path_for(&self, provider: CloudProvider) -> PathBuf {
-        self.root.join(format!("{}.key", provider.keychain_account()))
+        self.root
+            .join(format!("{}.key", provider.keychain_account()))
     }
 }
 

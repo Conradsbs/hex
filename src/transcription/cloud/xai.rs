@@ -118,11 +118,8 @@ impl XaiGrokStream {
         let url = streaming_url(ws_base, language);
         let key = api_key.expose();
         let auth = format!("Bearer {key}");
-        let transport = TungsteniteTransport::connect(
-            &url,
-            &[("Authorization", &auth)],
-            vec![key.to_owned()],
-        )?;
+        let transport =
+            TungsteniteTransport::connect(&url, &[("Authorization", &auth)], vec![key.to_owned()])?;
         Self::from_transport(Box::new(transport), key.to_owned())
     }
 
@@ -161,9 +158,7 @@ impl XaiGrokStream {
         }
         if !stream.created {
             transport.close();
-            return Err(
-                "xAI Grok STT did not send transcript.created before timeout".to_string(),
-            );
+            return Err("xAI Grok STT did not send transcript.created before timeout".to_string());
         }
         stream.transport = transport;
         Ok(stream)
@@ -220,8 +215,7 @@ impl XaiGrokStream {
         if let Some(error) = &self.error {
             return Err(error.clone());
         }
-        if !self.confirmed && !(self.chunks.is_empty() && self.tentative.is_empty())
-        {
+        if !self.confirmed && !(self.chunks.is_empty() && self.tentative.is_empty()) {
             return Err(
                 "xAI Grok STT did not confirm the end of the session; the last utterance may be incomplete"
                     .into(),
@@ -298,7 +292,11 @@ impl XaiGrokStream {
     /// only the last utterance must not drop the earlier ones.
     fn assembled_text(&self) -> String {
         let heard = self.heard_text();
-        let Some(done) = self.final_done_text.as_deref().filter(|text| !text.is_empty()) else {
+        let Some(done) = self
+            .final_done_text
+            .as_deref()
+            .filter(|text| !text.is_empty())
+        else {
             return heard;
         };
         let done_words = normalized_words(done);
@@ -503,10 +501,7 @@ pub fn transcribe_batch(
         transcript: Option<String>,
     }
     let parsed: BatchResponse = serde_json::from_str(&resp_body).map_err(|error| {
-        redact_secrets(
-            &format!("xAI Grok STT response invalid: {error}"),
-            &[key],
-        )
+        redact_secrets(&format!("xAI Grok STT response invalid: {error}"), &[key])
     })?;
     Ok(parsed
         .text
