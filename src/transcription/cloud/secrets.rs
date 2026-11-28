@@ -13,6 +13,7 @@ use std::fmt;
 use std::fs;
 #[cfg(test)]
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU8, Ordering};
 
 use super::CloudProvider;
 
@@ -306,12 +307,88 @@ pub fn set_test_secret_store(store: Option<std::sync::Arc<dyn SecretStore>>) {
     TEST_STORE.with(|cell| *cell.borrow_mut() = store);
 }
 
+/// Whether each provider's key is stored, as last read or written by this
+/// process. The model picker and History ask on every frame, and each
+/// Keychain read costs a system call (and can raise an access prompt after
+/// the app's signature changes), so presence is read once and then kept in
+/// step by Hex's own saves and deletes. Reading the key itself (each
+/// dictation) still goes to the store and refreshes this.
+struct PresenceCache([AtomicU8; 2]);
+
+const UNKNOWN: u8 = 0;
+const ABSENT: u8 = 1;
+const PRESENT: u8 = 2;
+
+impl PresenceCache {
+    const fn new() -> Self {
+        Self([AtomicU8::new(UNKNOWN), AtomicU8::new(UNKNOWN)])
+    }
+
+    fn slot(&self, provider: CloudProvider) -> &AtomicU8 {
+        &self.0[match provider {
+            CloudProvider::AssemblyAi => 0,
+            CloudProvider::XaiGrok => 1,
+        }]
+    }
+
+    fn remember(&self, provider: CloudProvider, present: bool) {
+        self.slot(provider)
+            .store(if present { PRESENT } else { ABSENT }, Ordering::Release);
+    }
+
+    fn forget(&self, provider: CloudProvider) {
+        self.slot(provider).store(UNKNOWN, Ordering::Release);
+    }
+
+    /// Presence from the cache, reading the store only the first time. A
+    /// read error is not remembered, so the next call asks again.
+    fn present(
+        &self,
+        provider: CloudProvider,
+        read: impl FnOnce() -> Result<Option<SecretString>, String>,
+    ) -> bool {
+        match self.slot(provider).load(Ordering::Acquire) {
+            PRESENT => true,
+            ABSENT => false,
+            _ => match read() {
+                Ok(secret) => {
+                    let present = secret.is_some_and(|secret| !secret.is_empty());
+                    self.remember(provider, present);
+                    present
+                }
+                Err(_) => false,
+            },
+        }
+    }
+
+    fn observe(&self, provider: CloudProvider, read: &Result<Option<SecretString>, String>) {
+        if let Ok(secret) = read {
+            self.remember(
+                provider,
+                secret.as_ref().is_some_and(|secret| !secret.is_empty()),
+            );
+        }
+    }
+
+    fn after_write(&self, provider: CloudProvider, present: bool, result: &Result<(), String>) {
+        match result {
+            Ok(()) => self.remember(provider, present),
+            // The store may or may not have changed; ask it next time.
+            Err(_) => self.forget(provider),
+        }
+    }
+}
+
+static PRESENCE: PresenceCache = PresenceCache::new();
+
 pub fn get_api_key(provider: CloudProvider) -> Result<Option<SecretString>, String> {
     #[cfg(test)]
     if let Some(store) = TEST_STORE.with(|cell| cell.borrow().clone()) {
         return store.get(provider);
     }
-    OsSecretStore.get(provider)
+    let read = OsSecretStore.get(provider);
+    PRESENCE.observe(provider, &read);
+    read
 }
 
 pub fn set_api_key(provider: CloudProvider, key: &str) -> Result<(), String> {
@@ -324,11 +401,14 @@ pub fn set_api_key(provider: CloudProvider, key: &str) -> Result<(), String> {
             store.set(provider, &secret)
         };
     }
-    if secret.is_empty() {
-        OsSecretStore.delete(provider)
-    } else {
+    let present = !secret.is_empty();
+    let result = if present {
         OsSecretStore.set(provider, &secret)
-    }
+    } else {
+        OsSecretStore.delete(provider)
+    };
+    PRESENCE.after_write(provider, present, &result);
+    result
 }
 
 pub fn delete_api_key(provider: CloudProvider) -> Result<(), String> {
@@ -336,7 +416,9 @@ pub fn delete_api_key(provider: CloudProvider) -> Result<(), String> {
     if let Some(store) = TEST_STORE.with(|cell| cell.borrow().clone()) {
         return store.delete(provider);
     }
-    OsSecretStore.delete(provider)
+    let result = OsSecretStore.delete(provider);
+    PRESENCE.after_write(provider, false, &result);
+    result
 }
 
 pub fn has_api_key(provider: CloudProvider) -> bool {
@@ -344,5 +426,56 @@ pub fn has_api_key(provider: CloudProvider) -> bool {
     if let Some(store) = TEST_STORE.with(|cell| cell.borrow().clone()) {
         return store.has_key(provider);
     }
-    OsSecretStore.has_key(provider)
+    PRESENCE.present(provider, || OsSecretStore.get(provider))
+}
+
+#[cfg(test)]
+mod presence_tests {
+    use std::cell::Cell;
+
+    use super::*;
+
+    #[test]
+    fn presence_reads_the_store_once_then_follows_hex_own_writes() {
+        let cache = PresenceCache::new();
+        let reads = Cell::new(0);
+        let read = || {
+            reads.set(reads.get() + 1);
+            Ok(Some(SecretString::new("k")))
+        };
+        assert!(cache.present(CloudProvider::XaiGrok, read));
+        assert!(cache.present(CloudProvider::XaiGrok, || unreachable!("cached")));
+        assert_eq!(reads.get(), 1);
+
+        cache.after_write(CloudProvider::XaiGrok, false, &Ok(()));
+        assert!(!cache.present(CloudProvider::XaiGrok, || unreachable!("cached")));
+        // The other provider is separate.
+        assert!(!cache.present(CloudProvider::AssemblyAi, || Ok(None)));
+    }
+
+    #[test]
+    fn a_failed_read_or_write_is_asked_again() {
+        let cache = PresenceCache::new();
+        assert!(!cache.present(CloudProvider::AssemblyAi, || Err("locked".into())));
+        assert!(
+            cache.present(CloudProvider::AssemblyAi, || Ok(Some(SecretString::new(
+                "k"
+            ))))
+        );
+        cache.after_write(CloudProvider::AssemblyAi, false, &Err("denied".into()));
+        assert!(
+            cache.present(CloudProvider::AssemblyAi, || Ok(Some(SecretString::new(
+                "k"
+            ))))
+        );
+    }
+
+    #[test]
+    fn reading_the_key_refreshes_presence() {
+        let cache = PresenceCache::new();
+        cache.remember(CloudProvider::XaiGrok, true);
+        // Removed outside Hex; the next dictation's read notices.
+        cache.observe(CloudProvider::XaiGrok, &Ok(None));
+        assert!(!cache.present(CloudProvider::XaiGrok, || unreachable!("cached")));
+    }
 }
