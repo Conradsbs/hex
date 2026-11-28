@@ -104,6 +104,7 @@ behaviour or poor error surfacing, L = papercut / note.
 
 | i18n: translate the fork's cloud STT and mic-mute strings | pre-existing: `every_translated_string_has_every_language` failed on the base |
 | review fixes (pass 1) | see Review below |
+| review pass 2 | see Review below |
 
 ### Review
 
@@ -122,6 +123,12 @@ Pass 1 (gpt-6.2-sol, high, read-only) found 9 issues; 8 fixed in
    backs it; an absolute socket deadline needs a cancellable socket wrapper.
 8. Accepted: clone failure fails the connect; connect helpers capped at 3.
 9. Accepted: reads stamped with a write generation.
+
+Pass 2 found 6: accepted 1 (quit restore before the joins + fence), 3 (hog
+cleanup stays armed when the owner can't be read), 4 (tungstenite traces the
+API key: filtered out of `process.log`), 5 (test-only fn would be dead code on
+macOS), 6 (Settings re-reads key presence on open). Rejected 2 again (same as
+pass-1 #7, reason above).
 
 ### Proof
 
