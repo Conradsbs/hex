@@ -100,6 +100,7 @@ behaviour or poor error surfacing, L = papercut / note.
 | cloud keys: read key presence from the Keychain once, not on every frame | M2 |
 | cloud batch: scale request and poll deadlines with the clip's length | M3 |
 | clippy: fix the warnings that failed the -D warnings gate | pre-existing clippy failures in the fork + one from M2 |
+| cloud STT: a failed socket gets no goodbye writes | found during the pass: after a write timeout, the drop still wrote `Terminate`/`audio.done` + a close frame on the dead socket (~10 s more on the engine thread before the batch fallback) |
 
 ### Proof
 
@@ -112,4 +113,7 @@ behaviour or poor error surfacing, L = papercut / note.
   **15 of the new tests fail** (all the duplicate-text, dropped-text,
   truncated-success and stalled-connect cases) and all pass on this branch.
 - Mic mute: the mock HAL now models CoreAudio's documented toggle semantics
-  and missing devices; 10 new tests cover H5-H8.
+  and missing devices; 10 new tests cover H5-H8. The 7 that only use the old
+  API were run against the base the same way: **all 7 fail there** (one by
+  panicking inside the guard's drop) and pass here. The other 3 test new
+  entry points (`recover_stale`, `restore_before_exit`, crash simulation).
