@@ -550,3 +550,68 @@ fn batch_requests_get_more_time_for_longer_clips() {
         Duration::from_secs(630)
     );
 }
+
+/// Connected, then the network died: every write fails (as a write timeout
+/// does) and is counted.
+struct DeadAfterConnect {
+    first: VecDeque<WsIncoming>,
+    writes: Arc<Mutex<usize>>,
+    closes: Arc<Mutex<usize>>,
+}
+
+impl CloudWsTransport for DeadAfterConnect {
+    fn send_binary(&mut self, _data: Vec<u8>) -> Result<(), String> {
+        *self.writes.lock().unwrap() += 1;
+        Err("WebSocket send failed: Resource temporarily unavailable".into())
+    }
+    fn send_text(&mut self, _text: String) -> Result<(), String> {
+        *self.writes.lock().unwrap() += 1;
+        Err("WebSocket send failed: Resource temporarily unavailable".into())
+    }
+    fn try_recv(&mut self) -> Result<Option<WsIncoming>, String> {
+        Ok(None)
+    }
+    fn recv_timeout(&mut self, _timeout: Duration) -> Result<Option<WsIncoming>, String> {
+        Ok(self.first.pop_front())
+    }
+    fn close(&mut self) {
+        *self.closes.lock().unwrap() += 1;
+    }
+}
+
+fn dead_after_connect(
+    first: &str,
+) -> (Box<DeadAfterConnect>, Arc<Mutex<usize>>, Arc<Mutex<usize>>) {
+    let writes = Arc::new(Mutex::new(0));
+    let closes = Arc::new(Mutex::new(0));
+    (
+        Box::new(DeadAfterConnect {
+            first: vec![text(first)].into(),
+            writes: Arc::clone(&writes),
+            closes: Arc::clone(&closes),
+        }),
+        writes,
+        closes,
+    )
+}
+
+#[test]
+fn a_dead_socket_gets_no_goodbye_writes() {
+    // Each write on a dead network blocks for the write timeout, on the
+    // engine thread, ahead of the batch fallback.
+    let (transport, writes, closes) = dead_after_connect(BEGIN);
+    let mut stream = AssemblyAiStream::from_transport(transport, "aai-secret".into()).unwrap();
+    assert!(stream.feed(&[0.1; 1600]).is_err());
+    assert!(stream.finalize().is_err());
+    drop(stream);
+    assert_eq!(*writes.lock().unwrap(), 1, "only the write that failed");
+    assert_eq!(*closes.lock().unwrap(), 0);
+
+    let (transport, writes, closes) = dead_after_connect(CREATED);
+    let mut stream = XaiGrokStream::from_transport(transport, "xai-secret".into()).unwrap();
+    assert!(stream.feed(&[0.1; 1600]).is_err());
+    assert!(stream.finalize().is_err());
+    drop(stream);
+    assert_eq!(*writes.lock().unwrap(), 1, "only the write that failed");
+    assert_eq!(*closes.lock().unwrap(), 0);
+}

@@ -92,6 +92,18 @@ pub struct AssemblyAiStream {
 }
 
 impl AssemblyAiStream {
+    /// Runs one transport operation, remembering a failure: the socket is
+    /// then treated as dead, so later calls and the drop don't block on it.
+    fn io<T>(
+        &mut self,
+        op: impl FnOnce(&mut dyn CloudWsTransport) -> Result<T, String>,
+    ) -> Result<T, String> {
+        op(self.transport.as_mut()).map_err(|error| {
+            self.error.get_or_insert_with(|| error.clone());
+            error
+        })
+    }
+
     pub fn connect(ws_base: &str, api_key: &SecretString) -> Result<Self, String> {
         let url = streaming_url(ws_base);
         let key = api_key.expose();
@@ -141,7 +153,7 @@ impl AssemblyAiStream {
             let take = self.pcm_buffer.len().min(MAX_CHUNK_SAMPLES);
             let chunk: Vec<f32> = self.pcm_buffer.drain(..take).collect();
             let bytes = encode_pcm_s16le(&chunk);
-            self.transport.send_binary(bytes)?;
+            self.io(|t| t.send_binary(bytes))?;
         }
         self.drain_incoming()
     }
@@ -166,17 +178,16 @@ impl AssemblyAiStream {
                 rest.resize(MIN_CHUNK_SAMPLES, 0.0);
             }
             for chunk in rest.chunks(MAX_CHUNK_SAMPLES) {
-                self.transport.send_binary(encode_pcm_s16le(chunk))?;
+                self.io(|t| t.send_binary(encode_pcm_s16le(chunk)))?;
             }
         }
-        self.transport
-            .send_text(r#"{"type":"Terminate"}"#.to_string())?;
+        self.io(|t| t.send_text(r#"{"type":"Terminate"}"#.to_string()))?;
         self.terminate_sent = true;
         let deadline = Instant::now() + FINALIZE_TIMEOUT;
         let mut confirmed = false;
         while !self.terminated && Instant::now() < deadline {
             let remaining = deadline.saturating_duration_since(Instant::now());
-            match self.transport.recv_timeout(remaining)? {
+            match self.io(|t| t.recv_timeout(remaining))? {
                 Some(WsIncoming::Text(raw)) => {
                     let ended = self.handle_text(&raw)?;
                     confirmed |= ended;
@@ -223,7 +234,7 @@ impl AssemblyAiStream {
     }
 
     fn drain_incoming(&mut self) -> Result<(), String> {
-        while let Some(msg) = self.transport.try_recv()? {
+        while let Some(msg) = self.io(|t| t.try_recv())? {
             self.handle_incoming(msg)?;
             if self.terminated {
                 break;
@@ -328,6 +339,11 @@ impl AssemblyAiStream {
 
 impl Drop for AssemblyAiStream {
     fn drop(&mut self) {
+        // A failed socket gets no goodbye: each write could block for the
+        // write timeout on a dead network, ahead of the batch fallback.
+        if self.error.is_some() {
+            return;
+        }
         if !self.terminated && !self.terminate_sent {
             let _ = self
                 .transport

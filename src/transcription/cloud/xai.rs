@@ -110,6 +110,18 @@ pub struct XaiGrokStream {
 }
 
 impl XaiGrokStream {
+    /// Runs one transport operation, remembering a failure: the socket is
+    /// then treated as dead, so later calls and the drop don't block on it.
+    fn io<T>(
+        &mut self,
+        op: impl FnOnce(&mut dyn CloudWsTransport) -> Result<T, String>,
+    ) -> Result<T, String> {
+        op(self.transport.as_mut()).map_err(|error| {
+            self.error.get_or_insert_with(|| error.clone());
+            error
+        })
+    }
+
     pub fn connect(
         ws_base: &str,
         api_key: &SecretString,
@@ -176,7 +188,7 @@ impl XaiGrokStream {
             while self.pcm_buffer.len() >= MIN_CHUNK_SAMPLES {
                 let take = self.pcm_buffer.len().min(MAX_CHUNK_SAMPLES);
                 let chunk: Vec<f32> = self.pcm_buffer.drain(..take).collect();
-                self.transport.send_binary(encode_pcm_s16le(&chunk))?;
+                self.io(|t| t.send_binary(encode_pcm_s16le(&chunk)))?;
             }
         }
         self.drain_incoming()
@@ -197,16 +209,15 @@ impl XaiGrokStream {
         if self.created && !self.pcm_buffer.is_empty() {
             let rest = std::mem::take(&mut self.pcm_buffer);
             for chunk in rest.chunks(MAX_CHUNK_SAMPLES) {
-                self.transport.send_binary(encode_pcm_s16le(chunk))?;
+                self.io(|t| t.send_binary(encode_pcm_s16le(chunk)))?;
             }
         }
-        self.transport
-            .send_text(r#"{"type":"audio.done"}"#.to_string())?;
+        self.io(|t| t.send_text(r#"{"type":"audio.done"}"#.to_string()))?;
         self.audio_done_sent = true;
         let deadline = Instant::now() + FINALIZE_TIMEOUT;
         while !self.done && Instant::now() < deadline {
             let remaining = deadline.saturating_duration_since(Instant::now());
-            match self.transport.recv_timeout(remaining)? {
+            match self.io(|t| t.recv_timeout(remaining))? {
                 Some(msg) => self.handle_incoming(msg)?,
                 None => break,
             }
@@ -322,7 +333,7 @@ impl XaiGrokStream {
     }
 
     fn drain_incoming(&mut self) -> Result<(), String> {
-        while let Some(msg) = self.transport.try_recv()? {
+        while let Some(msg) = self.io(|t| t.try_recv())? {
             self.handle_incoming(msg)?;
             if self.done {
                 break;
@@ -399,6 +410,11 @@ fn early_close_error(detail: Option<String>) -> String {
 
 impl Drop for XaiGrokStream {
     fn drop(&mut self) {
+        // A failed socket gets no goodbye: each write could block for the
+        // write timeout on a dead network, ahead of the batch fallback.
+        if self.error.is_some() {
+            return;
+        }
         if !self.done && self.created && !self.audio_done_sent {
             let _ = self
                 .transport
