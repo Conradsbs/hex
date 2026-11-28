@@ -155,12 +155,12 @@ fn save_key(ui: &mut Ui, provider: CloudProvider) {
         ui.cloud_keys.status = Some((provider, tr("Enter an API key first").to_string(), true));
         return;
     }
-    if ui.live() {
-        if let Err(error) = cloud::set_api_key(provider, &raw) {
-            let safe = cloud::redact_secrets(&format!("{error:#}"), &[raw.as_str()]);
-            ui.cloud_keys.status = Some((provider, safe, true));
-            return;
-        }
+    if ui.live()
+        && let Err(error) = cloud::set_api_key(provider, &raw)
+    {
+        let safe = cloud::redact_secrets(&format!("{error:#}"), &[raw.as_str()]);
+        ui.cloud_keys.status = Some((provider, safe, true));
+        return;
     }
     // Clear the in-memory edit buffer immediately so the raw key doesn't linger.
     *ui.cloud_keys.field_mut(provider) = TextEdit::default();
@@ -184,12 +184,12 @@ fn save_key(ui: &mut Ui, provider: CloudProvider) {
 }
 
 fn clear_key(ui: &mut Ui, provider: CloudProvider) {
-    if ui.live() {
-        if let Err(error) = cloud::delete_api_key(provider) {
-            let safe = cloud::redact_secrets(&format!("{error:#}"), &[]);
-            ui.cloud_keys.status = Some((provider, safe, true));
-            return;
-        }
+    if ui.live()
+        && let Err(error) = cloud::delete_api_key(provider)
+    {
+        let safe = cloud::redact_secrets(&format!("{error:#}"), &[]);
+        ui.cloud_keys.status = Some((provider, safe, true));
+        return;
     }
     *ui.cloud_keys.field_mut(provider) = TextEdit::default();
     set_has_key(ui, provider, false);

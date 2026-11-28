@@ -32,7 +32,7 @@ struct GgufLocal {
 
 enum LocalBackend {
     Gguf(Box<GgufLocal>),
-    Cloud(crate::transcription::cloud::CloudTranscriber),
+    Cloud(Box<crate::transcription::cloud::CloudTranscriber>),
 }
 
 pub struct LocalTranscriber {
@@ -403,7 +403,7 @@ impl LocalTranscriber {
         let backend = cloud.backend().clone();
         let device_label = format!("{} (cloud)", cloud.provider().display_name());
         Self {
-            kind: LocalBackend::Cloud(cloud),
+            kind: LocalBackend::Cloud(Box::new(cloud)),
             selection,
             device_label,
             backend,

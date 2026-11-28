@@ -110,6 +110,7 @@ fn write_http_response(stream: &mut std::net::TcpStream, status: &str, body: &st
 }
 
 #[test]
+#[allow(clippy::result_large_err)] // tungstenite's handshake callback type
 fn assemblyai_ws_streams_raw_pcm_and_handles_events() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
@@ -246,6 +247,7 @@ fn assemblyai_ws_streams_raw_pcm_and_handles_events() {
 }
 
 #[test]
+#[allow(clippy::result_large_err)] // tungstenite's handshake callback type
 fn xai_grok_ws_waits_for_transcript_created_before_sending_audio() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();

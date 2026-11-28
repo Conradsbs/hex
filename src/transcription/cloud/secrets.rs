@@ -54,6 +54,7 @@ pub trait SecretStore: Send + Sync {
     fn set(&self, provider: CloudProvider, secret: &SecretString) -> Result<(), String>;
     fn delete(&self, provider: CloudProvider) -> Result<(), String>;
 
+    #[cfg(test)]
     fn has_key(&self, provider: CloudProvider) -> bool {
         self.get(provider)
             .ok()
