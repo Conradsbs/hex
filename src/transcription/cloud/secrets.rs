@@ -317,11 +317,19 @@ pub fn set_test_secret_store(store: Option<std::sync::Arc<dyn SecretStore>>) {
 /// dictation) still goes to the store and refreshes this.
 struct PresenceCache {
     slots: [AtomicU8; 2],
+    /// When each slot was last read from the store, as milliseconds since
+    /// `epoch`; a slot older than `PRESENCE_TTL` is read again, so a key
+    /// changed outside Hex (Keychain Access, another Hex) shows up within it.
+    read_at: [AtomicU64; 2],
+    epoch: std::sync::OnceLock<std::time::Instant>,
     /// Bumped by every save or delete. A read that started before a write
     /// finished must not publish what it saw over the write's result.
     writes: AtomicU64,
     publish: Mutex<()>,
 }
+
+/// How long a presence answer stands before the store is asked again.
+const PRESENCE_TTL: std::time::Duration = std::time::Duration::from_secs(30);
 
 const UNKNOWN: u8 = 0;
 const ABSENT: u8 = 1;
@@ -331,16 +339,34 @@ impl PresenceCache {
     const fn new() -> Self {
         Self {
             slots: [AtomicU8::new(UNKNOWN), AtomicU8::new(UNKNOWN)],
+            read_at: [AtomicU64::new(0), AtomicU64::new(0)],
+            epoch: std::sync::OnceLock::new(),
             writes: AtomicU64::new(0),
             publish: Mutex::new(()),
         }
     }
 
-    fn slot(&self, provider: CloudProvider) -> &AtomicU8 {
-        &self.slots[match provider {
+    fn index(provider: CloudProvider) -> usize {
+        match provider {
             CloudProvider::AssemblyAi => 0,
             CloudProvider::XaiGrok => 1,
-        }]
+        }
+    }
+
+    fn slot(&self, provider: CloudProvider) -> &AtomicU8 {
+        &self.slots[Self::index(provider)]
+    }
+
+    fn now_ms(&self) -> u64 {
+        self.epoch
+            .get_or_init(std::time::Instant::now)
+            .elapsed()
+            .as_millis() as u64
+    }
+
+    fn fresh_at(&self, provider: CloudProvider, now_ms: u64) -> bool {
+        let read_at = self.read_at[Self::index(provider)].load(Ordering::Acquire);
+        now_ms.saturating_sub(read_at) < PRESENCE_TTL.as_millis() as u64
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, ()> {
@@ -353,6 +379,7 @@ impl PresenceCache {
     }
 
     fn remember(&self, provider: CloudProvider, present: bool) {
+        self.read_at[Self::index(provider)].store(self.now_ms(), Ordering::Release);
         self.slot(provider)
             .store(if present { PRESENT } else { ABSENT }, Ordering::Release);
     }
@@ -373,9 +400,18 @@ impl PresenceCache {
         provider: CloudProvider,
         read: impl FnOnce() -> Result<Option<SecretString>, String>,
     ) -> bool {
+        self.present_at(provider, self.now_ms(), read)
+    }
+
+    fn present_at(
+        &self,
+        provider: CloudProvider,
+        now_ms: u64,
+        read: impl FnOnce() -> Result<Option<SecretString>, String>,
+    ) -> bool {
         match self.slot(provider).load(Ordering::Acquire) {
-            PRESENT => true,
-            ABSENT => false,
+            PRESENT if self.fresh_at(provider, now_ms) => true,
+            ABSENT if self.fresh_at(provider, now_ms) => false,
             _ => {
                 let generation = self.generation();
                 match read() {
@@ -527,6 +563,22 @@ mod presence_tests {
         // Removed outside Hex; the next dictation's read notices.
         cache.observe(CloudProvider::XaiGrok, cache.generation(), &Ok(None));
         assert!(!cache.present(CloudProvider::XaiGrok, || unreachable!("cached")));
+    }
+
+    #[test]
+    fn presence_is_read_again_once_it_is_old() {
+        let cache = PresenceCache::new();
+        cache.remember(CloudProvider::XaiGrok, true);
+        let read_at =
+            cache.read_at[PresenceCache::index(CloudProvider::XaiGrok)].load(Ordering::Acquire);
+        assert!(
+            cache.present_at(CloudProvider::XaiGrok, read_at + 1_000, || {
+                unreachable!("fresh")
+            })
+        );
+        // Past the TTL (the key was deleted in Keychain Access meanwhile).
+        let later = read_at + PRESENCE_TTL.as_millis() as u64 + 1;
+        assert!(!cache.present_at(CloudProvider::XaiGrok, later, || Ok(None)));
     }
 
     #[test]

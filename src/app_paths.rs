@@ -150,29 +150,40 @@ pub fn init_process_logging(shutdown: &'static AtomicBool) -> Result<PathBuf> {
     let log_dir = logs_dir()?;
     create_private_dir(&log_dir)?;
     let process_log = open_private_append(&log_dir.join("process.log"))?;
-    tracing_subscriber::fmt()
-        .with_env_filter(process_log_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env().ok(),
-        ))
-        .with_writer(std::io::stderr.and(Mutex::new(process_log)))
-        .init();
+    {
+        use tracing_subscriber::Layer as _;
+        use tracing_subscriber::layer::SubscriberExt as _;
+        use tracing_subscriber::util::SubscriberInitExt as _;
+        tracing_subscriber::registry()
+            .with(
+                tracing_subscriber::fmt::layer()
+                    .with_writer(std::io::stderr.and(Mutex::new(process_log)))
+                    .with_filter(process_log_filter(
+                        tracing_subscriber::EnvFilter::try_from_default_env().ok(),
+                    ))
+                    .with_filter(tracing_subscriber::filter::filter_fn(keeps_secrets_out)),
+            )
+            .init();
+    }
     log_panics();
     crate::desktop::log_trim::start(&log_dir);
     ctrlc::set_handler(|| shutdown.store(true, Ordering::Relaxed))?;
     Ok(log_dir)
 }
 
-/// `RUST_LOG`'s filter (else `hex=info`), never letting tungstenite's
-/// handshake trace through: it logs the whole upgrade request, cloud API
-/// key in its `Authorization` header included, and `process.log` is kept.
+/// `RUST_LOG`'s filter, else `hex=info`.
 fn process_log_filter(
     from_env: Option<tracing_subscriber::EnvFilter>,
 ) -> tracing_subscriber::EnvFilter {
-    let filter = from_env.unwrap_or_else(|| tracing_subscriber::EnvFilter::new("hex=info"));
-    match "tungstenite::handshake=debug".parse() {
-        Ok(directive) => filter.add_directive(directive),
-        Err(_) => filter,
-    }
+    from_env.unwrap_or_else(|| tracing_subscriber::EnvFilter::new("hex=info"))
+}
+
+/// Whether a record may reach `process.log`, whatever `RUST_LOG` asks for:
+/// tungstenite's debug and trace records carry the cloud API key (the whole
+/// upgrade request with its `Authorization` header) and the raw audio and
+/// transcript frames, and `process.log` is kept.
+fn keeps_secrets_out(metadata: &tracing::Metadata<'_>) -> bool {
+    !metadata.target().starts_with("tungstenite") || *metadata.level() <= tracing::Level::INFO
 }
 
 /// Records every panic in `process.log` before the installed report runs.
@@ -389,16 +400,26 @@ mod tests {
             }
         }
 
-        // Even with everything at trace, as a debugging RUST_LOG would ask.
         let captured = Captured::default();
         let writer = captured.clone();
-        let subscriber = tracing_subscriber::fmt()
-            .with_env_filter(super::process_log_filter(Some(
-                tracing_subscriber::EnvFilter::new("trace"),
-            )))
-            .with_writer(move || writer.clone())
-            .finish();
+        use tracing_subscriber::Layer as _;
+        use tracing_subscriber::layer::SubscriberExt as _;
+        // Even with tungstenite asked for at trace by name, as a debugging
+        // RUST_LOG would.
+        let subscriber = tracing_subscriber::registry().with(
+            tracing_subscriber::fmt::layer()
+                .with_writer(move || writer.clone())
+                .with_filter(super::process_log_filter(Some(
+                    tracing_subscriber::EnvFilter::new(
+                        "trace,tungstenite::handshake::client=trace,tungstenite::protocol=trace",
+                    ),
+                )))
+                .with_filter(tracing_subscriber::filter::filter_fn(
+                    super::keeps_secrets_out,
+                )),
+        );
         tracing::subscriber::with_default(subscriber, || {
+            tracing::trace!(target: "tungstenite::protocol", "Received frame: sk-sentinel-audio");
             tracing::trace!(
                 target: "tungstenite::handshake::client",
                 "Request: \"GET /v1/stt HTTP/1.1\\r\\nauthorization: Bearer sk-sentinel-key\""
@@ -408,6 +429,7 @@ mod tests {
         let _ = std::io::stdout().flush();
         let log = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
         assert!(!log.contains("sk-sentinel-key"), "{log}");
+        assert!(!log.contains("sk-sentinel-audio"), "{log}");
         assert!(log.contains("still traced"), "{log}");
     }
 }
