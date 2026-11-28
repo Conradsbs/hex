@@ -101,7 +101,6 @@ behaviour or poor error surfacing, L = papercut / note.
 | cloud batch: scale request and poll deadlines with the clip's length | M3 |
 | clippy: fix the warnings that failed the -D warnings gate | pre-existing clippy failures in the fork + one from M2 |
 | cloud STT: a failed socket gets no goodbye writes | found during the pass: after a write timeout, the drop still wrote `Terminate`/`audio.done` + a close frame on the dead socket (~10 s more on the engine thread before the batch fallback) |
-
 | i18n: translate the fork's cloud STT and mic-mute strings | pre-existing: `every_translated_string_has_every_language` failed on the base |
 | review fixes (pass 1) | see Review below |
 | review pass 2 | see Review below |
@@ -152,6 +151,12 @@ prompts). Also fixed `src/rune_ui.rs` crossing the 1,500-line cap.
 Pass 6 found 2, both accepted: ureq/ureq_proto wire traces (REST
 `Authorization`) capped in `process.log`; an unconfirmed swap keeps its token.
 
+Pass 7 found 1, rejected: a default-input write CoreAudio accepted but
+applies more than 250 ms later *and* during quit could still land after the
+quit's check. No evidence CoreAudio applies that write late (the poll is a
+hedge), and keeping the token until a swap is observed would block muting
+for good if it never lands. Review loop ended here.
+
 ### Proof
 
 - New event-merging tests (`src/transcription/cloud/event_tests.rs`) replay
@@ -167,3 +172,67 @@ Pass 6 found 2, both accepted: ureq/ureq_proto wire traces (REST
   API were run against the base the same way: **all 7 fail there** (one by
   panicking inside the guard's drop) and pass here. The other 3 test new
   entry points (`recover_stale`, `restore_before_exit`, crash simulation).
+
+## Summary
+
+What changed (all on `t3/hex-improve-reliability`, base `3ad9d84d`):
+
+- **Cloud dictation can't hang Hex any more**: the WebSocket connect is
+  bounded (6 s), writes time out (5 s), a dead socket gets no goodbye writes,
+  and at most 3 connect helpers can be stuck in a stalled resolver.
+- **No duplicated or silently truncated transcripts**: AssemblyAI turns are
+  keyed by `turn_order`; xAI chunk finals merge by `start`, `speech_final`
+  and a non-empty `transcript.done` win as documented; a stream only
+  succeeds after the provider confirms the end (`Termination` /
+  `transcript.done`), otherwise the whole clip goes to the batch endpoint.
+  Close codes and reasons reach the error.
+- **Mute other apps' mic always gives the mic back**: hog mode is only
+  toggled when Hex verifiably holds it; restore tokens are never overwritten
+  or dropped on unreadable state; the default input falls back to a real mic
+  when the old one is gone; quit restores before any join and fences new
+  swaps; launch recovery leaves live guards alone.
+- **Secrets**: Keychain presence is cached (30 s), read attribute-only (no
+  access prompts), refreshed on Settings open, and failed reads back off;
+  `process.log` hard-caps tungstenite and ureq below INFO, so `RUST_LOG=trace`
+  can't log API keys, audio, or transcripts.
+- **Repo gates**: cargo fmt, clippy `-D warnings` (Linux), code-shape (the
+  fork had pushed `src/rune_ui.rs` over its cap), and i18n (the fork's strings
+  had no translations) all pass now. Batch deadlines scale with clip length.
+
+Tests run (Linux, `nice -n 19`, 2 jobs):
+
+- `cargo clippy --locked --bin hex --all-targets -- -D warnings`: clean.
+- `python3 scripts/code-shape.py --check`: pass.
+- Full `cargo test --locked --bin hex`: 3468 passed, 1 failed, 22 ignored.
+  The one failure is `rune_ui::meeting_capsules::…early_stay_wake…`, which
+  fails the same way on the untouched base (checked in a throwaway worktree);
+  this branch doesn't touch it.
+- 15 new cloud tests and 7 new mic-mute tests were shown failing on the base.
+
+Not run / unproven on device:
+
+- Nothing ran on a Mac (no VM, per the session rules). macOS-only code was
+  reviewed, not compiled (no Apple SDK here): the CoreAudio HAL calls, the
+  attribute-only Keychain lookup (security-framework 3.7 `ItemSearchOptions`),
+  the cpal input listing for the stand-in default, and the quit hook in
+  `macos_rune.rs`.
+- The real AssemblyAI and xAI servers were never called; event shapes come
+  from their published docs.
+- `rune_ui::meeting_capsules::…early_stay_wake…` fails on this Linux box on
+  the base and on this branch alike (upstream test, untouched here).
+- `scripts/check` wasn't run as-is (needs cargo-nextest and the
+  `onnx-benchmark` feature); its fmt, code-shape and clippy stages were run by
+  hand.
+
+What Conrad should check on his Mac:
+
+1. Dictate with AssemblyAI and with xAI Grok: text appears once, nothing is
+   cut off at the end; pull Wi-Fi mid-dictation: Hex doesn't hang and either
+   falls back or shows an error.
+2. With "Mute microphone in other apps" on: during a dictation Zoom/Discord
+   hear nothing; afterwards they hear you again. Quit Hex mid-dictation, and
+   unplug a USB mic mid-dictation: other apps still get a working mic.
+3. Settings › General: save, clear, and re-open the API key rows; no
+   Keychain prompt loops after installing a newly signed build.
+4. Build on macOS: `cargo clippy --bin hex --all-targets -- -D warnings`
+   (the macOS-only code above was never compiled).
