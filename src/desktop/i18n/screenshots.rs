@@ -363,6 +363,7 @@ pub(super) fn entries(
             super::meeting_tags::TURKISH,
             super::meeting_retranscribe::TURKISH,
             super::rise_and_fall::TURKISH,
+            super::cloud_stt::TURKISH,
             super::window_refresh::TURKISH,
             super::horizon_typing::TURKISH,
             super::paste_dictation_audio::TURKISH,
