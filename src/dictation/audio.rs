@@ -111,6 +111,7 @@ pub struct DictationAudio {
 }
 
 struct State {
+    speech: crate::audio::other_apps_mic_mute::SpeechWindow,
     sample_rate: AtomicU64,
     captured_through: AtomicU64,
     device_name: Mutex<String>,
@@ -196,6 +197,8 @@ enum Command {
 }
 
 struct Owner {
+    #[cfg(test)]
+    call_reader: Option<bool>,
     input: RecoveringAudioInput,
     release_while_idle: bool,
     /// Whether the person is demonstrably away (the display asleep, the
@@ -463,6 +466,12 @@ impl DictationAudio {
         self.call(|reply| Command::MarkIntentional { reply })
     }
 
+    /// Release immediately on the listener thread. Context retrieval, the
+    /// final audio tail and Bluetooth teardown may still need the capture.
+    pub(crate) fn end_speech(&self) {
+        self.state.speech.end();
+    }
+
     pub fn finish(&self, at: CaptureInstant) -> Result<Finish> {
         self.finish_with_tail(at, FinishTail::After(Duration::ZERO))
     }
@@ -470,6 +479,7 @@ impl DictationAudio {
     /// Finishes at the exact `at` boundary, first waiting a bounded time for
     /// audio through `at + tail` when the capture would be transcribed.
     pub fn finish_with_tail(&self, at: CaptureInstant, tail: FinishTail) -> Result<Finish> {
+        self.end_speech();
         match tail {
             FinishTail::After(tail) => self.call(|reply| Command::Finish { at, tail, reply }),
             FinishTail::Immediate => self.call(|reply| Command::FinishImmediately { at, reply }),
@@ -477,11 +487,13 @@ impl DictationAudio {
     }
 
     pub fn cancel(&self) -> Result<()> {
+        self.end_speech();
         self.call(|reply| Command::Cancel { reply })
     }
 
     #[cfg(hex_capture)]
     pub fn cancel_spoken(&self, at: CaptureInstant) -> Result<Vec<f32>> {
+        self.end_speech();
         self.call(|reply| Command::CancelSpoken { at, reply })
     }
 
@@ -636,10 +648,18 @@ impl DictationAudio {
 
 impl Drop for DictationAudio {
     fn drop(&mut self) {
+        self.end_speech();
         let _ = self.commands.send(Command::Shutdown);
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
+    }
+}
+
+impl Drop for Owner {
+    fn drop(&mut self) {
+        // The listener's shared State can outlive a failed audio worker.
+        self.state.speech.end();
     }
 }
 
@@ -654,6 +674,7 @@ impl Owner {
         wake: ListenerWake,
     ) -> (Self, DictationAudio) {
         let state = Arc::new(State {
+            speech: crate::audio::other_apps_mic_mute::SpeechWindow::new(),
             sample_rate: AtomicU64::new(if input.is_open() {
                 u64::from(input.sample_rate())
             } else {
@@ -684,6 +705,8 @@ impl Owner {
         let owner = Self {
             input,
             release_while_idle,
+            #[cfg(test)]
+            call_reader: None,
             away: false,
             linger: MicrophoneLinger::default(),
             bluetooth_policy: BluetoothPolicy::default(),
@@ -719,6 +742,10 @@ impl Owner {
     }
 
     fn run(mut self) {
+        // A call may predate this listener (e.g. after a listener restart).
+        if self.needs_input_between_dictations() {
+            self.reconcile_input();
+        }
         loop {
             let next_command = match self.commands.try_recv() {
                 Ok(command) => Some(command),
@@ -771,6 +798,7 @@ impl Owner {
                     return true;
                 }
                 self.state.capture_generation.fetch_add(1, Ordering::AcqRel);
+                self.state.speech.arm();
                 if self.input.is_open() {
                     self.start_capture_at(kind, at);
                 } else {
@@ -794,6 +822,9 @@ impl Owner {
                     }
                     CaptureSlot::Recording { .. } => {
                         let became = self.capture.become_intentional(at);
+                        if became {
+                            self.begin_speech();
+                        }
                         self.first_audio.became_intentional(became)
                     }
                     CaptureSlot::Idle => false,
@@ -809,6 +840,9 @@ impl Owner {
                     }
                     CaptureSlot::Recording { .. } => {
                         let became = self.capture.mark_intentional();
+                        if became {
+                            self.begin_speech();
+                        }
                         self.first_audio.became_intentional(became)
                     }
                     CaptureSlot::Idle => false,
@@ -816,20 +850,23 @@ impl Owner {
                 let _ = reply.send(became_intentional);
             }
             Command::Finish { at, tail, reply } => {
+                self.state.speech.end();
                 self.finish_capture(at, FinishTail::After(tail), reply);
             }
             Command::FinishImmediately { at, reply } => {
+                self.state.speech.end();
                 self.finish_capture(at, FinishTail::Immediate, reply);
             }
             #[cfg(hex_capture)]
             Command::CancelSpoken { at, reply } => {
+                self.state.speech.end();
                 let bluetooth = self.teardowns_bluetooth();
                 let environment = bluetooth
                     .then(|| self.capture.take_recording_environment())
                     .flatten();
                 let samples = match self.slot {
                     CaptureSlot::Pending(_) => {
-                        if !self.input.is_open() && !self.capture_sink_open() {
+                        if !self.input.is_open() && !self.needs_input_between_dictations() {
                             self.input.cancel_open();
                         }
                         self.capture.cancel();
@@ -850,7 +887,8 @@ impl Owner {
                 let _ = reply.send(samples);
             }
             Command::Cancel { reply } => {
-                if !self.input.is_open() && !self.capture_sink_open() {
+                self.state.speech.end();
+                if !self.input.is_open() && !self.needs_input_between_dictations() {
                     self.input.cancel_open();
                 }
                 let bluetooth = self.teardowns_bluetooth();
@@ -909,7 +947,11 @@ impl Owner {
                 self.linger.clear();
                 self.bluetooth_policy.clear();
             }
-            Command::ReconcilePolicy => {}
+            Command::ReconcilePolicy => {
+                if !crate::app_settings::mute_other_apps_mic_while_dictating() {
+                    self.state.speech.end();
+                }
+            }
             #[cfg(test)]
             Command::InvalidateRecognition { reply } => {
                 let _ = reply.send(self.next_recognition_generation());
@@ -929,7 +971,10 @@ impl Owner {
                 }
                 let _ = reply.send(self.capture_sink.take().map(CaptureSink::close));
             }
-            Command::Shutdown => return false,
+            Command::Shutdown => {
+                self.state.speech.end();
+                return false;
+            }
         }
         true
     }
@@ -978,6 +1023,7 @@ impl Owner {
     /// Leaves any active capture, returning the slot to `Idle` and publishing
     /// `State::recording = false`.
     fn leave(&mut self) {
+        self.state.speech.end();
         debug_assert!(!self.capture.is_recording());
         self.input.pin_capture_device(None);
         crate::audio::airpods_stereo::note_dictation_finished();
@@ -1041,6 +1087,16 @@ impl Owner {
             .store(self.is_bluetooth(), Ordering::Release);
     }
 
+    /// A call that reads the virtual mic needs the same continuous source
+    /// as a screen recording. The sink itself is always running and does
+    /// not count. Respect an explicit away/suspended listener.
+    fn needs_input_between_dictations(&self) -> bool {
+        let reading = crate::audio::hex_microphone::call_reading();
+        #[cfg(test)]
+        let reading = self.call_reader.unwrap_or(reading);
+        self.capture_sink_open() || (!self.away && reading)
+    }
+
     fn capture_sink_open(&self) -> bool {
         #[cfg(hex_capture)]
         return self.capture_sink.is_some();
@@ -1070,6 +1126,7 @@ impl Owner {
                         "microphone audio skipped briefly; filled the gap with silence"
                     );
                 } else if let Some(gap) = gap {
+                    self.state.speech.end();
                     self.discontinuity_at = Some(Instant::now());
                     let was_recording = matches!(self.slot, CaptureSlot::Recording { .. });
                     let capture_generation = self.state.capture_generation.load(Ordering::Acquire);
@@ -1211,6 +1268,7 @@ impl Owner {
                     self.input.request_open();
                     return;
                 }
+                self.state.speech.end();
                 let was_recording = matches!(self.slot, CaptureSlot::Recording { .. });
                 let capture_generation = self.state.capture_generation.load(Ordering::Acquire);
                 let kept = self.keep_lost_capture(lost_through, true);
@@ -1230,7 +1288,7 @@ impl Owner {
                     kept,
                     keep_hotkey,
                 });
-                if self.releases_while_idle() && !self.capture_sink_open() {
+                if self.releases_while_idle() && !self.needs_input_between_dictations() {
                     self.close_input();
                 }
             }
@@ -1258,11 +1316,14 @@ impl Owner {
                     self.first_audio.await_audio(bluetooth, Instant::now());
                     if let Some(at) = pending.intentional_at {
                         let became = self.capture.become_intentional(at);
+                        if became {
+                            self.begin_speech();
+                        }
                         self.first_audio.became_intentional(became);
                     }
                 } else {
                     self.leave();
-                    if self.releases_while_idle() && !self.capture_sink_open() {
+                    if self.releases_while_idle() && !self.needs_input_between_dictations() {
                         self.close_input();
                     }
                 }
@@ -1290,6 +1351,12 @@ impl Owner {
         }
     }
 
+    fn begin_speech(&self) {
+        if crate::app_settings::mute_other_apps_mic_while_dictating() {
+            self.state.speech.intentional();
+        }
+    }
+
     fn start_capture_at(&mut self, kind: CaptureKind, at: CaptureInstant) {
         crate::audio::airpods_stereo::note_dictation_started();
         crate::audio::airpods_stereo::note_dictation_activity();
@@ -1298,7 +1365,10 @@ impl Owner {
             CaptureKind::Hotkey => self
                 .capture
                 .start_hotkey_at(at, crate::dictation::hotkey_pre_roll(while_dictating)),
-            CaptureKind::Programmatic => self.capture.start_programmatic_at(at),
+            CaptureKind::Programmatic => {
+                self.begin_speech();
+                self.capture.start_programmatic_at(at);
+            }
         }
         self.enter(CaptureSlot::Recording { kind });
     }
@@ -1361,13 +1431,8 @@ impl Owner {
         if !self.input.is_open() || self.input.is_recovering() {
             return;
         }
-        if self.releases_while_idle() {
-            // A capture sink is copying this microphone, so closing it would
-            // leave a gap in the capture: leave the stream as always-open
-            // mode does.
-            if self.capture_sink_open()
-                || (!self.closes_for_bluetooth() && crate::audio::linger::window().is_none())
-            {
+        if self.releases_while_idle() && !self.needs_input_between_dictations() {
+            if !self.closes_for_bluetooth() && crate::audio::linger::window().is_none() {
                 return;
             }
             tracing::warn!(
@@ -1637,6 +1702,54 @@ pub(crate) mod tests {
             control(&mut owner, |reply| Command::Cancel { reply });
         }
         crate::labs::apply(&Default::default());
+    }
+
+    #[test]
+    fn call_privacy_ends_on_release_cancel_loss_and_owner_shutdown() {
+        for exit in ["release", "cancel", "loss", "shutdown", "replace"] {
+            let (mut owner, audio, _samples) = owner_for_test(true);
+            let at = capture_time();
+            start(&mut owner, at);
+            assert!(
+                !audio.state.speech.active(),
+                "a provisional tap muted the call"
+            );
+            control(&mut owner, |reply| Command::MarkIntentional { reply });
+            assert!(audio.state.speech.active(), "hold did not mute");
+            match exit {
+                "release" => {
+                    audio.end_speech();
+                    assert!(audio.is_recording());
+                    assert!(!audio.state.speech.active());
+                    control(&mut owner, |reply| Command::MarkIntentional { reply });
+                    assert!(!audio.state.speech.active(), "late intent after release");
+                    let _ = control(&mut owner, |reply| Command::Finish {
+                        at,
+                        tail: Duration::ZERO,
+                        reply,
+                    });
+                }
+                "cancel" => control(&mut owner, |reply| Command::Cancel { reply }),
+                "loss" => owner.handle_input(RecoveringAudioInputEvent::Interrupted),
+                "replace" => start(&mut owner, at),
+                _ => drop(owner),
+            }
+            assert!(!audio.state.speech.active(), "{exit} left call muted");
+        }
+    }
+
+    #[test]
+    fn call_privacy_cannot_be_rearmed_by_a_late_cold_open() {
+        let (mut owner, audio, _samples) = owner_for_test(false);
+        let at = capture_time();
+        start(&mut owner, at);
+        control(&mut owner, |reply| Command::MarkIntentional { reply });
+        audio.end_speech();
+        let event = next_input_event(&mut owner);
+        assert!(matches!(event, RecoveringAudioInputEvent::Reopened));
+        owner.handle_input(event);
+        assert!(owner.capture.is_intentional());
+        assert!(!audio.state.speech.active());
     }
 
     #[test]

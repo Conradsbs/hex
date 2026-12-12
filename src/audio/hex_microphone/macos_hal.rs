@@ -296,18 +296,30 @@ pub(super) fn run_sink_supervisor() {
         let started = CAPTURE_RING.counters();
         let mut reported = started;
         let mut last_report = Instant::now();
+        let mut idle_polls = 0u8;
         while crate::app_settings::hex_microphone_enabled()
             && device_is_alive(sink_id)
             && crate::audio::audio_service_restart_generation() == restart_gen
         {
-            thread::sleep(Duration::from_millis(250));
+            // The input owner reads only the cached bit. Never query HAL from
+            // an audio callback, or keep the real mic open for the sink alone.
+            let in_use = super::call_using_virtual_mic();
+            // A transient read failure must not tear down the whole call.
+            // This grace applies to the source lifetime only, never to mute.
+            idle_polls = if in_use {
+                0
+            } else {
+                idle_polls.saturating_add(1)
+            };
+            if in_use || idle_polls == 3 {
+                super::note_call_reading(in_use);
+            }
+            thread::sleep(Duration::from_millis(100));
             if last_report.elapsed() >= RING_REPORT_INTERVAL {
                 last_report = Instant::now();
                 let now = CAPTURE_RING.counters();
                 // Only while an app reads Hex Microphone: an idle released
                 // microphone underflows on every callback by design.
-                let in_use = translate_uid_to_device(HEX_MICROPHONE_UID)
-                    .is_some_and(device_is_running_somewhere);
                 if in_use && now != reported {
                     tracing::info!(
                         underflows = now.0 - reported.0,
@@ -320,6 +332,7 @@ pub(super) fn run_sink_supervisor() {
             }
         }
 
+        super::note_call_reading(false);
         SINK_STREAMING.store(false, Ordering::Release);
         let _ = unsafe { AudioDeviceStop(sink_id, proc_id) };
         let _ = unsafe { AudioDeviceDestroyIOProcID(sink_id, proc_id) };

@@ -186,7 +186,7 @@ impl super::Owner {
     /// While Stereo HFP holds the headset, closing Hex's stream would not
     /// return it to A2DP anyway, so keep the stop tone and skip the burst.
     pub(super) fn teardowns_bluetooth(&self) -> bool {
-        if stereo_hfp_engaged(&self.input) {
+        if self.needs_input_between_dictations() || stereo_hfp_engaged(&self.input) {
             return false;
         }
         self.is_bluetooth()
@@ -194,7 +194,9 @@ impl super::Owner {
     }
 
     pub(super) fn on_open_failed(&mut self, error: &str) {
-        if !self.input.is_active() && (self.capture_sink_open() || !self.releases_while_idle()) {
+        if !self.input.is_active()
+            && (self.needs_input_between_dictations() || !self.releases_while_idle())
+        {
             self.input.back_off_open_failure(error);
             self.state.recovering.store(true, Ordering::Release);
         }
@@ -276,7 +278,7 @@ impl super::Owner {
             .flatten();
         let mut finish = match self.slot {
             super::CaptureSlot::Pending(_) => {
-                if !self.capture_sink_open() {
+                if !self.needs_input_between_dictations() {
                     self.input.cancel_open();
                 }
                 Finish::Discard
@@ -316,7 +318,7 @@ impl super::Owner {
             || window.is_zero()
             || (!self.bluetooth_policy.keeps_warm()
                 && self.bluetooth_policy.other_output_running(now));
-        if !self.capture_sink_open() {
+        if !self.needs_input_between_dictations() {
             if close_now {
                 self.linger.clear();
                 self.bluetooth_policy.clear();
@@ -356,7 +358,7 @@ impl super::Owner {
         let keep_bluetooth_warm = self.bluetooth_policy.keeps_warm();
         self.input
             .request_voice_isolation(crate::labs::voice_isolation(), self.input_idle());
-        if self.capture_sink_open()
+        if self.needs_input_between_dictations()
             || (!self.closes_for_bluetooth() && !self.release_while_idle && !self.away)
         {
             if self.release_while_idle || self.away {
@@ -364,7 +366,10 @@ impl super::Owner {
             }
             self.bluetooth_policy.clear();
             if !self.input.is_active() {
-                if self.is_bluetooth() && keep_bluetooth_warm && !self.capture_sink_open() {
+                if self.is_bluetooth()
+                    && keep_bluetooth_warm
+                    && !self.needs_input_between_dictations()
+                {
                     self.input.request_open();
                 } else {
                     self.input.request_recovery();

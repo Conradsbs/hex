@@ -74,6 +74,7 @@ pub(super) fn handle_hotkey_action(
             emit_state(events, true, device)
         }
         HotkeyAction::Finish | HotkeyAction::FinishNow => {
+            dictation.end_speech();
             // The capture's own page, or none rather than the last
             // dictation's.
             let context = context.finish(events)?;
@@ -100,6 +101,7 @@ pub(super) fn handle_hotkey_action(
             .map(drop)
         }
         HotkeyAction::Discard(_) | HotkeyAction::Cancel | HotkeyAction::CancelShortcut => {
+            dictation.end_speech();
             worker.cancel_hotkey();
             context.cancel();
             feedback::retract_start();
@@ -405,6 +407,7 @@ pub(super) fn control_dictation(
         ),
         false if !recording => ControlReply::unchanged("Dictation isn't recording"),
         false => {
+            input.end_speech();
             // Whether this command prints, read before a print-only
             // recording's start reply joins it: a plain stop answers as a
             // plain stop does.

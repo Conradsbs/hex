@@ -971,6 +971,7 @@ pub fn listen(
                     && dictation_worker.started_by_shortcut()
                     && let Some(writer) = paste_lab.writer()
                 {
+                    input.end_speech();
                     writer.cancel(&input, capture_at)?;
                     context.cancel();
                     feedback::retract_start();

@@ -40,6 +40,7 @@ pub(super) fn finish(
     let Some((shortcut, action)) = finished else {
         return Ok(());
     };
+    input.end_speech();
     let (raw, print) = hotkeys.resolve_action(shortcut, action);
     let phrase = match reason {
         Reason::Stop(phrase) => Some(phrase),

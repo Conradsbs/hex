@@ -177,21 +177,39 @@ impl HexMicRingBuffer {
 
 static CAPTURE_RING: HexMicRingBuffer = HexMicRingBuffer::new();
 static SINK_STREAMING: AtomicBool = AtomicBool::new(false);
-static SILENCED_FOR_MIC_MUTE: AtomicBool = AtomicBool::new(false);
+// A connected call needs the real microphone even between dictations.
+#[cfg(target_os = "macos")]
+static CALL_READING: AtomicBool = AtomicBool::new(false);
 
-/// Forces Hex Microphone's virtual sink to emit pure silence while Hex is
-/// using it as a fallback system default input during dictation.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-pub(crate) fn set_silenced_for_mic_mute(silent: bool) {
-    SILENCED_FOR_MIC_MUTE.store(silent, Ordering::Release);
+#[cfg(target_os = "macos")]
+pub(crate) fn call_reading() -> bool {
+    CALL_READING.load(Ordering::Acquire)
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn note_call_reading(reading: bool) {
+    if CALL_READING.swap(reading, Ordering::AcqRel) != reading {
+        // A fully idle input sleeps on its command queue.
+        crate::dictation::audio::notify_policy_changed();
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn call_using_virtual_mic() -> bool {
+    macos_hal::translate_uid_to_device(HEX_MICROPHONE_UID)
+        .is_some_and(macos_hal::device_is_running_somewhere)
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn sink_streaming() -> bool {
+    SINK_STREAMING.load(Ordering::Acquire)
 }
 
 fn virtual_mic_muted() -> bool {
     #[cfg(target_os = "macos")]
-    if crate::audio::recording_environment::private_recording_active() {
-        return true;
-    }
-    SILENCED_FOR_MIC_MUTE.load(Ordering::Acquire)
+    return crate::audio::other_apps_mic_mute::private_recording_active();
+    #[cfg(not(target_os = "macos"))]
+    false
 }
 
 static SUPERVISOR_STARTED: AtomicBool = AtomicBool::new(false);
@@ -352,7 +370,11 @@ pub fn sync_from_settings(mode: VoiceFilterMode, comfort_noise: bool, strength: 
 /// Whether a dictation is past its hold threshold, so the filter applies.
 #[cfg(target_os = "macos")]
 fn dictating() -> bool {
-    crate::audio::recording_environment::intentional_recording_active()
+    if crate::app_settings::mute_other_apps_mic_while_dictating() {
+        virtual_mic_muted()
+    } else {
+        crate::audio::recording_environment::intentional_recording_active()
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -1498,6 +1520,36 @@ mod pipewire_source;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn call_privacy_resumes_the_first_buffer_after_rapid_releases() {
+        let window = crate::audio::other_apps_mic_mute::SpeechWindow::for_virtual_callback_test();
+        let mut feed = switched_on_feed(48_000);
+        let mut engine = TunedFilterConfig::default().build_engine();
+        let mut frame = [0.0; 256];
+        CAPTURE_RING.clear();
+        SINK_STREAMING.store(true, Ordering::Release);
+        for i in 0..1_000 {
+            window.arm();
+            window.intentional();
+            feed.push(&[0.875; 256]);
+            // Including a call that doesn't pull any audio while muted.
+            if i % 2 == 0 {
+                render(&mut engine, &mut frame);
+                assert!(frame.iter().all(|v| *v == 0.0));
+            }
+            window.end();
+            feed.push(&[-0.125; 256]);
+            render(&mut engine, &mut frame);
+            assert!(
+                frame.iter().all(|v| *v == -0.125),
+                "cycle {i} lost call audio or leaked dictation"
+            );
+        }
+        SINK_STREAMING.store(false, Ordering::Release);
+        CAPTURE_RING.clear();
+    }
 
     #[test]
     fn private_dictation_never_queues_audio_when_the_call_stops_pulling() {

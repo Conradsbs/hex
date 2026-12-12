@@ -124,6 +124,40 @@ fn record_utterance(owner: &mut Owner, start_at: CaptureInstant) -> CaptureInsta
 }
 
 #[test]
+fn call_privacy_preserves_the_bluetooth_feed_through_release_and_idle() {
+    let (mut owner, audio) = owner_with_transport(
+        Transport::Bluetooth,
+        true,
+        RecordingEnvironmentController::for_test(),
+    );
+    owner.release_while_idle = true;
+    owner.bluetooth_policy.set_keep_warm_for_test(Some(false));
+    owner.call_reader = Some(true);
+    let at = record_utterance(&mut owner, capture_time());
+    assert!(audio.state.speech.active());
+    audio.end_speech();
+    assert!(audio.is_recording(), "transcription still owns the tail");
+    assert!(
+        !audio.state.speech.active(),
+        "key-up releases before draining the tail"
+    );
+    let _ = control(&mut owner, |reply| Command::Finish {
+        at,
+        tail: Duration::ZERO,
+        reply,
+    });
+    owner.reconcile_input_at(Instant::now() + Duration::from_secs(3_600));
+    assert!(
+        owner.input.is_open(),
+        "the call still needs the real microphone"
+    );
+    owner.call_reader = Some(false);
+    owner.away = true;
+    owner.reconcile_input_at(Instant::now() + Duration::from_secs(3_601));
+    assert!(!owner.input.is_open(), "the call no longer owns the stream");
+}
+
+#[test]
 fn bluetooth_input_starts_closed_while_idle_and_opens_on_press() {
     let (input, resolved_name) =
         open_initial_input(None, 0, None, false, |_, _| Some("Wireless Headset".into()));

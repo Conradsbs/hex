@@ -1,25 +1,17 @@
 //! Mutes other applications' microphones while Hex is dictating on macOS,
 //! keeping Hex's own capture running on the real hardware input device.
 //!
-//! Strategy:
-//! 1. Primary: claim CoreAudio hog mode (`kAudioDevicePropertyHogMode`) on the
-//!    real hardware input device Hex is capturing from, setting the hog PID to
-//!    Hex's own PID so other processes lose exclusive access while Hex keeps
-//!    capturing. Restore to the previous hog PID (`-1`) on drop/cancel.
-//! 2. Fallback (if the device does not support hog mode or hog acquisition
-//!    fails): switch the system default input device to the silent virtual
-//!    device (`anomaly.hex.microphone`, silenced during this window) while Hex
-//!    keeps capturing from the real hardware device by UID. Restore the
-//!    previous default input on drop/cancel.
-//!
-//! Crash/cancel safety:
-//! Before mutating CoreAudio state, a small restore token is written under
-//! Application Support (`mic-mute-restore.json`); the default-input swap never
-//! happens without one. Normal teardown removes the token only after the HAL
-//! restore succeeds. A token that survives (a failed restore, a crash) is
-//! retried before the next engagement, right before the process exits, and at
-//! the next launch. Hog mode's setter is a toggle, so it is only ever written
-//! to give back hog mode this process verifiably holds.
+//! Calls already using Hex Microphone keep the same device throughout. A
+//! single speech gate silences the virtual stream. For physical inputs a
+//! dedicated worker reconciles the latest request with CoreAudio, outside
+//! the media, Bluetooth, and transcription queues. A persisted token covers
+//! a failed or interrupted restore. A hog write toggles ownership, so we
+//! only release hardware we still own.
+
+#[cfg(any(target_os = "macos", test))]
+mod speech;
+#[cfg(target_os = "macos")]
+pub(crate) use speech::{SpeechWindow, private_recording_active};
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -83,9 +75,13 @@ pub(crate) trait MicMuteHal: Send + 'static {
     /// Returns whether `device_uid` is currently present in the audio HAL.
     fn device_exists(&self, device_uid: &str) -> bool;
 
-    /// Silences or un-silences Hex Microphone's audio sink output during the
-    /// fallback default-input swap window.
-    fn set_virtual_mic_silence(&mut self, _silent: bool) {}
+    fn virtual_in_use(&self) -> bool {
+        false
+    }
+
+    fn virtual_ready(&self) -> bool {
+        self.device_exists(HEX_MICROPHONE_UID)
+    }
 
     /// UIDs of the real input devices present now (never Hex Microphone),
     /// for a stand-in default input when the previous one is gone.
@@ -184,14 +180,19 @@ pub(crate) struct OtherAppsMicGuard<H: MicMuteHal> {
 impl<H: MicMuteHal> OtherAppsMicGuard<H> {
     /// Engages other-apps microphone muting if `enabled` is true.
     /// When `enabled` is false, performs no HAL calls and writes no token.
-    pub(crate) fn start(mut hal: H, token_path: Option<PathBuf>, enabled: bool) -> Self {
+    #[cfg(test)]
+    pub(crate) fn start(hal: H, token_path: Option<PathBuf>, enabled: bool) -> Self {
+        Self::start_while(hal, token_path, || enabled)
+    }
+
+    fn start_while(mut hal: H, token_path: Option<PathBuf>, wanted: impl Fn() -> bool) -> Self {
         let idle = |hal, token_path| Self {
             hal,
             token_path,
             engaged: EngagedStrategy::None,
             swap_unconfirmed: false,
         };
-        if !enabled {
+        if !wanted() {
             return idle(hal, token_path);
         }
         let _changes = hal_changes();
@@ -217,6 +218,15 @@ impl<H: MicMuteHal> OtherAppsMicGuard<H> {
             }
         }
 
+        // Exclusive access can tear down a call client's input stream. A
+        // client reading Hex Microphone is already muted at both callbacks.
+        if !wanted()
+            || hal.virtual_in_use()
+            || hal.default_input_uid().as_deref() == Some(HEX_MICROPHONE_UID)
+        {
+            return idle(hal, token_path);
+        }
+
         let self_pid = hal.current_pid();
 
         // 1. Primary: hog mode on the real hardware input device.
@@ -238,21 +248,24 @@ impl<H: MicMuteHal> OtherAppsMicGuard<H> {
                     previous_pid: prev_pid,
                     owner_pid: self_pid,
                 };
-                // CoreAudio releases a dead process's hog mode itself, so a
-                // missing token only costs the log line, not the microphone.
-                let _ = write_token(token_path.as_deref(), &token);
+                // Do not change hardware without a way to retry a failed release.
+                if !write_token(token_path.as_deref(), &token) {
+                    return idle(hal, token_path);
+                }
+                if !wanted() {
+                    remove_token(token_path.as_deref());
+                    return idle(hal, token_path);
+                }
                 let set = hal.set_hog_mode(&hardware_uid, self_pid);
                 // A claim whose owner can't be read back may still have
                 // succeeded: stay armed (token and guard) so the release
                 // checks again, rather than leaving the device hogged.
-                let owner = set.as_ref().ok().map(|()| hal.get_hog_mode(&hardware_uid));
-                let held = match owner {
-                    Some(Some(pid)) => pid == self_pid,
-                    Some(None) => hal.device_exists(&hardware_uid),
-                    None => false,
+                let held = match hal.get_hog_mode(&hardware_uid) {
+                    Some(pid) => pid == self_pid,
+                    None => hal.device_exists(&hardware_uid),
                 };
                 match set {
-                    Ok(()) if held => {
+                    _ if held => {
                         tracing::info!(
                             device_uid = %hardware_uid,
                             "claimed hog mode on hardware input to mute other apps while dictating"
@@ -296,7 +309,8 @@ impl<H: MicMuteHal> OtherAppsMicGuard<H> {
         // 2. Fallback: temporarily switch the system default input to the
         //    silent Hex Microphone virtual device while Hex keeps capturing
         //    from the real hardware device by UID.
-        if hal.device_exists(HEX_MICROPHONE_UID)
+        if wanted()
+            && hal.virtual_ready()
             && let Some(prev_default) = hal.default_input_uid()
             && prev_default != HEX_MICROPHONE_UID
         {
@@ -312,18 +326,29 @@ impl<H: MicMuteHal> OtherAppsMicGuard<H> {
                 );
                 return idle(hal, token_path);
             }
-            hal.set_virtual_mic_silence(true);
-            match hal.set_default_input_uid(HEX_MICROPHONE_UID) {
-                Ok(()) => {
+            if !wanted() {
+                remove_token(token_path.as_deref());
+                return idle(hal, token_path);
+            }
+            let switched = hal.set_default_input_uid(HEX_MICROPHONE_UID);
+            match switched {
+                // Some drivers report an error despite applying the change.
+                Err(error) if hal.default_input_uid().as_deref() == Some(&prev_default) => {
+                    remove_token(token_path.as_deref());
+                    tracing::warn!(%error, "could not switch default input to Hex Microphone");
+                }
+                _ => {
                     // Wait (briefly) until the HAL reports the switch, so a
                     // restore never reads the old default while the switch is
                     // still landing and deletes the token too early.
-                    let confirmed = (0..25).any(|attempt| {
-                        if attempt > 0 {
-                            std::thread::sleep(std::time::Duration::from_millis(10));
+                    let mut confirmed = false;
+                    for _ in 0..25 {
+                        confirmed = hal.default_input_uid().as_deref() == Some(HEX_MICROPHONE_UID);
+                        if confirmed || !wanted() {
+                            break;
                         }
-                        hal.default_input_uid().as_deref() == Some(HEX_MICROPHONE_UID)
-                    });
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
                     if !confirmed {
                         tracing::warn!(
                             "the system default input did not report Hex Microphone yet"
@@ -342,14 +367,6 @@ impl<H: MicMuteHal> OtherAppsMicGuard<H> {
                         },
                         swap_unconfirmed: !confirmed,
                     };
-                }
-                Err(error) => {
-                    hal.set_virtual_mic_silence(false);
-                    remove_token(token_path.as_deref());
-                    tracing::warn!(
-                        %error,
-                        "could not switch system default input to Hex Microphone while dictating"
-                    );
                 }
             }
         }
@@ -398,9 +415,7 @@ impl<H: MicMuteHal> OtherAppsMicGuard<H> {
         if restored {
             remove_token(self.token_path.as_deref());
         } else {
-            tracing::warn!(
-                "keeping the mic-mute restore token: the next dictation, quit, or launch retries"
-            );
+            tracing::warn!("keeping the mic-mute restore token: the microphone worker will retry");
         }
         set_live(self.token_path.as_deref(), false);
     }
@@ -472,7 +487,6 @@ fn release_hog<H: MicMuteHal>(
 /// the user moved elsewhere during the dictation is left alone. True once the
 /// default input is no longer Hex Microphone because of Hex.
 fn restore_default_input<H: MicMuteHal>(hal: &mut H, previous_default_uid: &str) -> bool {
-    hal.set_virtual_mic_silence(false);
     match hal.default_input_uid() {
         Some(uid) if uid == HEX_MICROPHONE_UID => {}
         Some(_) => {
@@ -491,7 +505,14 @@ fn restore_default_input<H: MicMuteHal>(hal: &mut H, previous_default_uid: &str)
                 device_uid = %previous_default_uid,
                 "restored the previous system default input"
             );
-            return true;
+            // Acceptance can precede application of a route change.
+            return hal
+                .default_input_uid()
+                .is_some_and(|uid| uid != HEX_MICROPHONE_UID);
+        }
+        Err(error) if hal.device_exists(previous_default_uid) => {
+            tracing::warn!(%error, "will retry restoring the original microphone");
+            return false;
         }
         Err(error) => error,
     };
@@ -515,7 +536,9 @@ fn restore_default_input<H: MicMuteHal>(hal: &mut H, previous_default_uid: &str)
                 stand_in = %stand_in,
                 "the previous default input could not be restored; using another real microphone"
             );
-            return true;
+            return hal
+                .default_input_uid()
+                .is_some_and(|uid| uid != HEX_MICROPHONE_UID);
         }
     }
     tracing::warn!(
@@ -667,15 +690,8 @@ fn remove_token(path: Option<&Path>) {
 // Native macOS CoreAudio HAL implementation
 
 #[cfg(target_os = "macos")]
+#[derive(Clone, Copy)]
 pub(crate) struct NativeMacMicMuteHal;
-
-#[cfg(target_os = "macos")]
-pub(crate) type NativeGuard = OtherAppsMicGuard<NativeMacMicMuteHal>;
-
-#[cfg(target_os = "macos")]
-pub(crate) fn start_native(enabled: bool) -> NativeGuard {
-    OtherAppsMicGuard::start(NativeMacMicMuteHal, default_token_path(), enabled)
-}
 
 /// Recovers state a crashed earlier run left behind. Safe to call at any
 /// time: a token a live guard of this process holds is left alone.
@@ -895,8 +911,13 @@ mod macos_hal {
             translate_uid_to_device(uid).is_some()
         }
 
-        fn set_virtual_mic_silence(&mut self, silent: bool) {
-            crate::audio::hex_microphone::set_silenced_for_mic_mute(silent);
+        fn virtual_in_use(&self) -> bool {
+            crate::audio::hex_microphone::call_reading()
+                || crate::audio::hex_microphone::call_using_virtual_mic()
+        }
+
+        fn virtual_ready(&self) -> bool {
+            crate::audio::hex_microphone::sink_streaming() && self.device_exists(HEX_MICROPHONE_UID)
         }
 
         fn real_input_uids(&self) -> Vec<String> {
@@ -930,7 +951,8 @@ mod tests {
         hog_modes: HashMap<String, Option<i32>>,
         default_input: Option<String>,
         devices: Vec<String>,
-        virtual_mic_silenced: bool,
+        virtual_in_use: bool,
+        error_after_write: bool,
         fail_hog_set: bool,
         fail_hog_release: bool,
         fail_default_set: bool,
@@ -1001,6 +1023,9 @@ mod tests {
                 current
             };
             st.hog_modes.insert(device_uid.to_owned(), Some(next));
+            if st.error_after_write {
+                return Err("driver reported an error after toggling".into());
+            }
             Ok(())
         }
 
@@ -1021,6 +1046,9 @@ mod tests {
                 st.pending_default = Some(device_uid.to_owned());
             } else {
                 st.default_input = Some(device_uid.to_owned());
+            }
+            if st.error_after_write {
+                return Err("driver reported an error after switching".into());
             }
             Ok(())
         }
@@ -1045,10 +1073,8 @@ mod tests {
                 .collect()
         }
 
-        fn set_virtual_mic_silence(&mut self, silent: bool) {
-            let mut st = self.state.lock().unwrap();
-            st.virtual_mic_silenced = silent;
-            st.calls.push(format!("silence:{silent}"));
+        fn virtual_in_use(&self) -> bool {
+            self.state.lock().unwrap().virtual_in_use
         }
     }
 
@@ -1061,6 +1087,182 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir.join(RESTORE_TOKEN_FILENAME)
+    }
+
+    fn wait_for(check: impl Fn() -> bool) {
+        let start = std::time::Instant::now();
+        while !check() {
+            assert!(
+                start.elapsed() < std::time::Duration::from_secs(3),
+                "microphone did not converge"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    }
+
+    fn call_hardware(hog: bool) -> (MockHal, Arc<Mutex<MockState>>) {
+        MockHal::new(MockState {
+            self_pid: 4242,
+            hardware_uid: Some("Mic".into()),
+            default_input: Some("Mic".into()),
+            hog_modes: HashMap::from([("Mic".into(), hog.then_some(-1))]),
+            devices: vec!["Mic".into(), HEX_MICROPHONE_UID.into()],
+            ..Default::default()
+        })
+    }
+
+    #[test]
+    fn an_active_virtual_call_never_loses_its_device_or_its_physical_source() {
+        let path = temp_token_path("virtual_call");
+        for default_virtual in [false, true] {
+            let (hal, state) = call_hardware(true);
+            {
+                let mut s = state.lock().unwrap();
+                s.virtual_in_use = !default_virtual;
+                if default_virtual {
+                    s.default_input = Some(HEX_MICROPHONE_UID.into());
+                }
+            }
+            for _ in 0..100 {
+                let guard = OtherAppsMicGuard::start(hal.clone(), Some(path.clone()), true);
+                assert_eq!(guard.engaged(), &EngagedStrategy::None);
+            }
+            assert!(state.lock().unwrap().calls.is_empty());
+            assert!(!path.exists());
+        }
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn a_driver_error_after_engagement_still_restores_the_original_microphone() {
+        for hog in [true, false] {
+            let path = temp_token_path("post-write-error");
+            let (hal, state) = call_hardware(hog);
+            state.lock().unwrap().error_after_write = true;
+            let guard = OtherAppsMicGuard::start(hal.clone(), Some(path.clone()), true);
+            assert!(path.exists());
+            assert_ne!(guard.engaged(), &EngagedStrategy::None);
+            state.lock().unwrap().error_after_write = false;
+            drop(guard);
+            assert!(!path.exists());
+            assert_eq!(hal.default_input_uid().as_deref(), Some("Mic"));
+            if hog {
+                assert_eq!(hal.get_hog_mode("Mic"), Some(-1));
+            }
+            let _ = fs::remove_dir_all(path.parent().unwrap());
+        }
+    }
+
+    #[test]
+    fn physical_release_retries_while_idle_without_a_restart_or_second_press() {
+        for hog in [true, false] {
+            let path = temp_token_path(if hog { "hog-retry" } else { "swap-retry" });
+            let (hal, state) = call_hardware(hog);
+            let (window, worker) = speech::with_worker(hal.clone(), path.clone());
+            window.arm();
+            window.intentional();
+            wait_for(|| {
+                if hog {
+                    hal.get_hog_mode("Mic") == Some(4242)
+                } else {
+                    hal.default_input_uid().as_deref() == Some(HEX_MICROPHONE_UID)
+                }
+            });
+            {
+                let mut s = state.lock().unwrap();
+                s.fail_hog_release = true;
+                s.fail_default_set = true;
+            }
+            window.end();
+            assert!(!window.active());
+            wait_for(|| state.lock().unwrap().calls.len() >= 4);
+            assert!(path.exists(), "must not forget an unconfirmed release");
+            {
+                let mut s = state.lock().unwrap();
+                s.fail_hog_release = false;
+                s.fail_default_set = false;
+            }
+            wait_for(|| !path.exists());
+            assert_eq!(hal.default_input_uid().as_deref(), Some("Mic"));
+            if hog {
+                assert_eq!(hal.get_hog_mode("Mic"), Some(-1));
+            }
+            drop(window);
+            worker.join().unwrap();
+            let _ = fs::remove_dir_all(path.parent().unwrap());
+        }
+    }
+
+    #[test]
+    fn a_slow_driver_does_not_queue_late_mutes_after_a_burst() {
+        let path = temp_token_path("burst");
+        let (hal, state) = call_hardware(true);
+        let (window, worker) = speech::with_worker(hal.clone(), path.clone());
+        window.arm();
+        window.intentional();
+        wait_for(|| hal.get_hog_mode("Mic") == Some(4242));
+        // Block the driver while holding the microphone, including the
+        // read needed to release exclusive mode. Key-up must not block.
+        let blocked = state.lock().unwrap();
+        window.end();
+        for _ in 0..10_000 {
+            window.arm();
+            window.intentional();
+            assert!(window.active());
+            window.end();
+            assert!(!window.active());
+        }
+        drop(blocked);
+        wait_for(|| !path.exists());
+        drop(window);
+        worker.join().unwrap();
+        let s = state.lock().unwrap();
+        assert_eq!(s.calls, ["set_hog:Mic:4242", "set_hog:Mic:-1"]);
+        assert_eq!(s.hog_modes["Mic"], Some(-1));
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn a_late_default_swap_recovers_automatically_after_key_up() {
+        let path = temp_token_path("async-swap");
+        let (hal, state) = call_hardware(false);
+        state.lock().unwrap().delay_default_set = true;
+        let (window, worker) = speech::with_worker(hal.clone(), path.clone());
+        window.arm();
+        window.intentional();
+        wait_for(|| state.lock().unwrap().pending_default.is_some());
+        window.end();
+        assert!(!window.active());
+        std::thread::sleep(std::time::Duration::from_millis(65));
+        {
+            let mut s = state.lock().unwrap();
+            s.default_input = s.pending_default.take();
+            s.delay_default_set = false;
+        }
+        wait_for(|| hal.default_input_uid().as_deref() == Some("Mic") && !path.exists());
+        drop(window);
+        worker.join().unwrap();
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn accepted_but_unapplied_default_restore_is_not_success() {
+        let path = temp_token_path("restore-readback");
+        let (hal, state) = call_hardware(false);
+        let (window, worker) = speech::with_worker(hal.clone(), path.clone());
+        window.arm();
+        window.intentional();
+        wait_for(|| hal.default_input_uid().as_deref() == Some(HEX_MICROPHONE_UID));
+        state.lock().unwrap().delay_default_set = true;
+        window.end();
+        wait_for(|| state.lock().unwrap().calls.len() >= 3);
+        assert!(path.exists());
+        state.lock().unwrap().delay_default_set = false;
+        wait_for(|| !path.exists());
+        assert_eq!(hal.default_input_uid().as_deref(), Some("Mic"));
+        drop(window);
+        worker.join().unwrap();
+        let _ = fs::remove_dir_all(path.parent().unwrap());
     }
 
     #[test]
@@ -1158,7 +1360,6 @@ mod tests {
         {
             let st = state.lock().unwrap();
             assert_eq!(st.default_input.as_deref(), Some(HEX_MICROPHONE_UID));
-            assert!(st.virtual_mic_silenced);
         }
         assert!(token_path.exists());
 
@@ -1166,7 +1367,6 @@ mod tests {
         {
             let st = state.lock().unwrap();
             assert_eq!(st.default_input.as_deref(), Some("Virtual-Friendly-Mic"));
-            assert!(!st.virtual_mic_silenced);
         }
         assert!(!token_path.exists());
         let _ = fs::remove_dir_all(token_path.parent().unwrap());
@@ -1514,7 +1714,6 @@ mod tests {
         restore_before_exit(&mut exiting, &token_path);
         let st = state.lock().unwrap();
         assert_eq!(st.default_input.as_deref(), Some("RealMic"));
-        assert!(!st.virtual_mic_silenced);
         drop(st);
         assert!(!token_path.exists());
         // `_exit` follows; the guard never drops.
