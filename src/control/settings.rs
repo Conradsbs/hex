@@ -1732,6 +1732,18 @@ mod tests {
     }
 
     #[test]
+    fn send_phrase_accepts_one_word_and_is_opt_in() {
+        let old = AppSettings::default();
+        assert!(!old.labs.send_phrase);
+        assert_eq!(old.labs.send_phrase_text, "Send the prompt");
+        let change = apply(&old, "labs.send_phrase_text", "  Abschicken  ", &rules()).unwrap();
+        assert_eq!(change.settings.labs.send_phrase_text, "Abschicken");
+        for invalid in ["", " ... ", "first\nsecond"] {
+            assert!(apply(&old, "labs.send_phrase_text", invalid, &rules()).is_err());
+        }
+    }
+
+    #[test]
     fn a_stop_phrase_needs_two_words_and_six_letters() {
         let change = apply(&AppSettings::default(), "labs.stop_phrase", "on", &rules()).unwrap();
         assert!(change.settings.labs.stop_phrase);

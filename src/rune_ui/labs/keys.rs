@@ -93,6 +93,7 @@ pub(super) fn row_key(lab: super::Lab) -> &'static str {
         Feature::KeepMicrophoneOpen => "lab-keep-microphone-open",
         Feature::VoicePrompt => "lab-voice-prompt",
         Feature::CursorContext => "lab-cursor-context",
+        Feature::SendPhrase => "lab-send-phrase",
         Feature::StopPhrase => "lab-stop-phrase",
         Feature::Signature => "lab-signature",
         Feature::HudHeight => "lab-hud-height",

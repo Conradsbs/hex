@@ -415,6 +415,36 @@ fn settings_reopened_sends_its_whole_tree_to_the_new_adapter() {
 }
 
 #[test]
+fn send_phrase_can_be_enabled_edited_and_disabled_independently() {
+    let mut rt = runtime("mac-labs");
+    rt.update(|ui, _| ui.lab_store.search = rune::TextEdit::new("Send phrase"));
+    settle(&mut rt);
+    assert!(!rt.state.settings.labs.send_phrase);
+    assert!(rt.find("send-phrase-text").is_none());
+    assert!(rt.accessibility_action("lab-send-phrase", Action::Click, None));
+    settle(&mut rt);
+    assert!(rt.state.settings.labs.send_phrase);
+    assert!(rt.find("send-phrase-text").is_some());
+    assert_eq!(rt.state.lab_store.send_phrase.text, "Send the prompt");
+    rt.update(|ui, _| ui.lab_store.send_phrase = rune::TextEdit::new("!"));
+    rt.state.flush_drafts();
+    settle(&mut rt);
+    assert!(rt.find("send-phrase-text-error").is_some());
+    assert_eq!(rt.state.settings.labs.send_phrase_text, "Send the prompt");
+    rt.update(|ui, _| ui.lab_store.send_phrase = rune::TextEdit::new("Launch"));
+    rt.state.flush_drafts();
+    settle(&mut rt);
+    assert_eq!(rt.state.settings.labs.send_phrase_text, "Launch");
+    assert!(!rt.state.settings.labs.stop_phrase);
+    assert!(!rt.state.settings.labs.yolo_mode);
+    assert!(rt.accessibility_action("lab-send-phrase", Action::Click, None));
+    settle(&mut rt);
+    assert!(!rt.state.settings.labs.send_phrase);
+    assert!(rt.find("send-phrase-text").is_none());
+    assert_eq!(rt.state.settings.labs.send_phrase_text, "Launch");
+}
+
+#[test]
 fn airpods_direct_capture_lab_switch_is_off_by_default_and_flips_through_accessibility() {
     let mut rt = runtime("linux-labs");
     assert!(!rt.state.settings.labs.airpods_direct_capture);

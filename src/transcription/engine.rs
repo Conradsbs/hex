@@ -516,6 +516,7 @@ impl TranscriptionEngine {
             live_text: || {
                 crate::labs::live_text()
                     || crate::labs::stop_phrase()
+                    || crate::labs::send_phrase()
                     || crate::dictation::live_text::demanded()
             },
             prewarms: true,

@@ -191,6 +191,9 @@ static VOICE_PROMPT_PHRASE: LazyLock<RwLock<String>> =
 static STOP_PHRASE_TEXT: LazyLock<RwLock<String>> =
     LazyLock::new(|| RwLock::new(crate::dictation::stop_phrase::DEFAULT_PHRASE.to_owned()));
 
+static SEND_PHRASE_TEXT: LazyLock<RwLock<String>> =
+    LazyLock::new(|| RwLock::new(crate::dictation::stop_phrase::DEFAULT_SEND_PHRASE.to_owned()));
+
 /// The signature appended to each normal dictation. Empty appends nothing; an
 /// invalid saved text reads as the default.
 static SIGNATURE_TEXT: LazyLock<RwLock<String>> =
@@ -366,6 +369,9 @@ fn store_all(settings: &LabsSettings) {
     .then(|| settings.auto_languages.clone());
     store_voice_prompt_phrase(&settings.voice_prompt_phrase);
     store_stop_phrase_text(&settings.stop_phrase_text);
+    *SEND_PHRASE_TEXT
+        .write()
+        .unwrap_or_else(|error| error.into_inner()) = settings.send_phrase_text.clone();
     store_signature_text(&settings.signature_text);
     SIGNATURE_SAME_LINE.store(settings.signature_same_line, Ordering::Release);
     store_clipboard_phrase_text(&settings.clipboard_phrase_text);

@@ -396,6 +396,19 @@ impl DictationHotkey {
         Some(HotkeyAction::Finish)
     }
 
+    /// A spoken Send may finish a held shortcut, too. Consume its eventual
+    /// release without starting or finishing a second capture.
+    pub fn finish_spoken_send(&mut self) -> Option<HotkeyAction> {
+        if !matches!(self.state, State::Recording { .. }) {
+            return self.finish_hands_free();
+        }
+        self.state = State::Dirty;
+        self.stale_keys_neutral_since = None;
+        self.chord_break_at = None;
+        self.cancel_confirm.ended();
+        Some(HotkeyAction::Finish)
+    }
+
     pub fn suppresses_recognition(&self) -> bool {
         !matches!(self.state, State::Idle { .. })
     }

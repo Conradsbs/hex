@@ -111,6 +111,8 @@ struct InferenceJob {
     /// Labs › Stop phrase: the words its capture ended with, read when the
     /// phrase was heard, removed from the transcript before processing.
     stop_phrase: Option<String>,
+    /// Snapshot at submission, only for a normal shortcut paste.
+    send_phrase: Option<String>,
 }
 
 struct ProcessorJob {
@@ -599,6 +601,10 @@ impl DictationWorker {
             recording,
             paste_audio,
             send_gate,
+            send_phrase: (send_gate.is_some()
+                && stop_phrase.is_none()
+                && crate::labs::send_phrase())
+            .then(crate::labs::send_phrase_text),
             stop_phrase,
         }) {
             Ok(()) => {
@@ -956,7 +962,19 @@ fn run_inference_worker(
             job.context.transcription_model = transcribed.model;
             job.context.heard_language = transcribed.language;
             ocr_prompt = transcribed.ocr_prompt;
-            let raw = transcribed.text;
+            let mut raw = transcribed.text;
+            if let (Some(gate), Some(phrase)) = (&mut job.send_gate, job.send_phrase.as_deref()) {
+                // A manual release can beat the live detection event. The
+                // final words still decide, before corrections or rewriting.
+                if !crate::labs::stop_phrase()
+                    || !crate::dictation::stop_phrase::ends_with_phrase(
+                        &raw,
+                        &crate::labs::stop_phrase_text(),
+                    )
+                {
+                    gate.strip_send_phrase(&mut raw, phrase);
+                }
+            }
             // Labs › Stop phrase: the words that finished this capture never
             // reach the text, and a capture that was only the phrase reads as
             // empty.
@@ -1664,6 +1682,94 @@ mod tests {
                 "{name}: {text}"
             );
         }
+    }
+
+    #[test]
+    fn spoken_send_strips_only_the_final_command_then_pastes_before_return() {
+        use crate::app_settings::LabsSettings;
+        use crate::dictation::yolo_mode::{SETTLE, SendGate};
+        let run = |raw: &str, phrase: &str, success: bool, copy_only: bool, pid: i32| {
+            crate::labs::apply(&LabsSettings {
+                copy_only,
+                ..Default::default()
+            });
+            let now = Instant::now();
+            let mut gate = SendGate::open_at(now);
+            let mut text = raw.to_owned();
+            gate.strip_send_phrase(&mut text, phrase);
+            if gate.spoken() {
+                assert_eq!(gate.send_at(now), now + SETTLE);
+            }
+            let mut calls = Vec::new();
+            let mut paste = |text: &str, mode| {
+                calls.push(match mode {
+                    PasteMode::Return => "Return".into(),
+                    PasteMode::CopyOnly => format!("copy {text}"),
+                    _ => format!("paste {text}"),
+                });
+                if !success {
+                    return Err(eyre!("insertion failed"));
+                }
+                Ok(text.to_owned())
+            };
+            let mut pending = PendingSend::default();
+            let target = TranscriptionTarget::Paste;
+            let completed = CompletedTranscript {
+                raw: text.clone(),
+                text,
+                nothing: false,
+                application: None,
+                bundle_name: None,
+                return_to: None,
+                processing: None,
+                recording: None,
+                timings: JobTimings {
+                    send_gate: Some(gate),
+                    ..processing_job(target).timings
+                },
+            };
+            let result = output_history::deliver_completed(
+                target,
+                completed,
+                &mut paste,
+                &mut None,
+                None,
+                &mut pending,
+            );
+            assert_eq!(result.is_ok(), success);
+            pending.landing_in(1);
+            pending.resolve(Some(pid), &mut paste, None);
+            pending.resolve(Some(pid), &mut paste, None);
+            calls
+        };
+        let phrase = "send the prompt";
+        for (raw, expected) in [
+            (
+                "Plan my trip. Send the prompt!",
+                vec!["paste Plan my trip.", "Return"],
+            ),
+            (
+                "Say send the prompt later.",
+                vec!["paste Say send the prompt later."],
+            ),
+            ("Send the prompt.", vec![]),
+            ("... Send the prompt!", vec![]),
+            ("Plain dictation", vec!["paste Plain dictation"]),
+            (
+                "Plan, send the prompts.",
+                vec!["paste Plan, send the prompts."],
+            ),
+        ] {
+            assert_eq!(run(raw, phrase, true, false, 1), expected);
+        }
+        assert_eq!(
+            run("Grüße, ABSCHICKEN.", "abschicken", true, false, 1),
+            ["paste Grüße", "Return"]
+        );
+        assert_eq!(run("Test send", "send", false, false, 1), ["paste Test"]);
+        assert_eq!(run("Test send", "send", true, false, 2), ["paste Test"]);
+        assert_eq!(run("Test send", "send", true, true, 1), ["copy Test"]);
+        crate::labs::apply(&LabsSettings::default());
     }
 
     #[test]

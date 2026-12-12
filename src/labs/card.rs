@@ -82,6 +82,7 @@ impl Feature {
             Self::YoloMode => "YOLO mode",
             Self::CopyDictationAudio => "Copy dictation audio",
             Self::StopPhrase => "Stop phrase",
+            Self::SendPhrase => "Send phrase",
             Self::HoldThroughKeys => "Hold through other keys",
             Self::ModesEditor => "Modes editor",
             Self::SkipShortRewrites => "Paste short dictations fast",
@@ -353,6 +354,9 @@ impl Feature {
             }
             Self::CopyDictationAudio => {
                 "Copy a kept dictation's audio as a file from History, the menu bar, or the tray. Needs Keep recordings."
+            }
+            Self::SendPhrase => {
+                "Say this at the end to stop dictation. Hex removes the phrase, pastes your text and presses Return."
             }
             Self::StopPhrase => {
                 "Say a phrase to finish a hands-free dictation. The phrase isn't added to the text."

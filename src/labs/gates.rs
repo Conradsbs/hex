@@ -800,6 +800,19 @@ pub fn stop_phrase_text() -> String {
         .clone()
 }
 
+pub fn send_phrase() -> bool {
+    cfg!(target_os = "macos") && feature_on(Feature::SendPhrase)
+}
+
+#[cfg(target_os = "macos")]
+pub fn send_phrase_text() -> String {
+    ensure_loaded();
+    SEND_PHRASE_TEXT
+        .read()
+        .unwrap_or_else(|error| error.into_inner())
+        .clone()
+}
+
 /// Labs › Signature: a normal dictation's final text carries the saved
 /// signature on its own line at the end, before it is pasted, kept in
 /// History, and remembered for Paste Last (every OS; read as each output

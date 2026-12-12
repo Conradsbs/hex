@@ -578,6 +578,10 @@ pub struct LabsSettings {
     /// field returns to its default.
     #[serde(deserialize_with = "deserialize_phrase")]
     pub stop_phrase_text: String,
+    /// Strip a final spoken command and press Return after pasting on macOS.
+    pub send_phrase: bool,
+    #[serde(deserialize_with = "deserialize_send_phrase")]
+    pub send_phrase_text: String,
     /// Every normal dictation is signed with `signature_text` on its own line
     /// at the end (every OS).
     pub signature: bool,
@@ -730,6 +734,17 @@ where
     }
 }
 
+fn deserialize_send_phrase<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let phrase = String::deserialize(deserializer)?;
+    match crate::dictation::stop_phrase::send_phrase_problem(phrase.trim()) {
+        Some(error) => Err(serde::de::Error::custom(error)),
+        None => Ok(phrase.trim().to_owned()),
+    }
+}
+
 /// A saved `signature_text` must pass
 /// [`crate::dictation::signature::text_problem`]; another value fails to
 /// load, so the field returns to the default with the usual launch note.
@@ -863,6 +878,8 @@ impl Default for LabsSettings {
             voice_prompt_phrase: crate::dictation::voice_prompt::DEFAULT_PHRASE.to_owned(),
             dictation_style: false,
             dictation_style_choice: DictationStyle::Polished,
+            send_phrase: false,
+            send_phrase_text: crate::dictation::stop_phrase::DEFAULT_SEND_PHRASE.to_owned(),
             stop_phrase: false,
             stop_phrase_text: crate::dictation::stop_phrase::DEFAULT_PHRASE.to_owned(),
             signature: false,

@@ -795,6 +795,17 @@
       "title": "Stop phrase"
     },
     {
+      "added": "2026-12-12",
+      "group": "dictation",
+      "groupTitle": "Dictation",
+      "id": "send-phrase",
+      "oses": [
+        "macos"
+      ],
+      "summary": "Say this at the end to stop dictation. Hex removes the phrase, pastes your text and presses Return.",
+      "title": "Send phrase"
+    },
+    {
       "added": "2026-11-16",
       "group": "shortcuts",
       "groupTitle": "Shortcuts",

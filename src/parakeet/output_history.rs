@@ -98,6 +98,19 @@ impl<F: FnMut(&str, PasteMode, Option<&[f32]>) -> Result<String>> OutputAdapter
     }
 
     fn insert(&mut self, text: &str, plan: InsertPlan) -> Result<InsertResult, String> {
+        // Promote a paste only. Copy-only and non-inserting targets never
+        // gain a Return from a spoken command. An existing YOLO send stays one.
+        let plan = match plan {
+            InsertPlan::Paste { standalone, .. }
+                if self.send_gate.is_some_and(|gate| gate.spoken()) =>
+            {
+                InsertPlan::Paste {
+                    send: true,
+                    standalone,
+                }
+            }
+            other => other,
+        };
         let (mode, send) = match plan {
             InsertPlan::CopyOnly => (PasteMode::CopyOnly, false),
             InsertPlan::Paste {
@@ -140,7 +153,10 @@ impl<F: FnMut(&str, PasteMode, Option<&[f32]>) -> Result<String>> OutputAdapter
         self.text_paste_ms = Some(pasted_at.duration_since(started).as_millis());
         self.inserted_at = Some(pasted_at);
         let generation = crate::paste::paste_generation();
-        let gate = self.send_gate.take().filter(|_| send);
+        let gate = self
+            .send_gate
+            .take()
+            .filter(|gate| send && (!gate.spoken() || !pasted.trim().is_empty()));
         let sent = gate.is_some();
         match gate {
             Some(gate) => self.pending.schedule(PendingReturn::new(

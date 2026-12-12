@@ -81,6 +81,9 @@ pub enum DictationAudioEvent {
         capture_generation: u64,
         phrase: String,
     },
+    SendPhrase {
+        capture_generation: u64,
+    },
     MaxDuration {
         capture_generation: u64,
     },
@@ -585,6 +588,7 @@ impl DictationAudio {
                 | DictationAudioEvent::StopPhrase {
                     capture_generation, ..
                 }
+                | DictationAudioEvent::SendPhrase { capture_generation }
                 | DictationAudioEvent::MaxDuration { capture_generation } => {
                     Some(*capture_generation)
                 }
@@ -1126,24 +1130,36 @@ impl Owner {
                     });
                 }
                 if let Some(partial) = self.capture.report_live_text()
-                    && crate::labs::stop_phrase()
+                    && matches!(
+                        self.slot,
+                        CaptureSlot::Recording {
+                            kind: CaptureKind::Hotkey
+                        }
+                    )
                 {
-                    // Labs › Stop phrase: a capture whose committed words, or
-                    // words read twice in a row, end with the phrase asks its
-                    // listener to finish it; the listener decides whether it is
-                    // still hands-free. The words ride along, read once here.
-                    let phrase = crate::labs::stop_phrase_text();
-                    if self
-                        .stop_phrase
-                        .observe(&partial.stable, &partial.tentative, &phrase)
+                    let capture_generation = self.state.capture_generation.load(Ordering::Acquire);
+                    // Stop wins if both commands match. A Send command only
+                    // requests a finish here, never a keystroke.
+                    if crate::labs::stop_phrase()
+                        && let phrase = crate::labs::stop_phrase_text()
+                        && self
+                            .stop_phrase
+                            .observe(&partial.stable, &partial.tentative, &phrase)
                     {
                         let _ = self.events.send(DictationAudioEvent::StopPhrase {
-                            capture_generation: self
-                                .state
-                                .capture_generation
-                                .load(Ordering::Acquire),
+                            capture_generation,
                             phrase,
                         });
+                    } else if crate::labs::send_phrase()
+                        && self.stop_phrase.observe_send(
+                            &partial.stable,
+                            &partial.tentative,
+                            &crate::labs::send_phrase_text(),
+                        )
+                    {
+                        let _ = self
+                            .events
+                            .send(DictationAudioEvent::SendPhrase { capture_generation });
                     }
                 }
                 if matches!(
@@ -1559,6 +1575,68 @@ pub(crate) mod tests {
             }
         }
         panic!("the microphone never opened");
+    }
+
+    #[test]
+    fn send_phrase_only_ends_its_own_shortcut_capture() {
+        use crate::transcription::engine::{Command as EngineCommand, Partial};
+        let (engine, commands) = TranscriptionEngine::for_test();
+        let (mut owner, input, _samples) = owner_for_test(true);
+        owner.engine = Some(Arc::new(engine.with_live_text()));
+        let mut at = capture_time();
+        let mut chunk = |owner: &mut Owner| {
+            at = at + Duration::from_millis(10);
+            owner.handle_input(RecoveringAudioInputEvent::Chunk {
+                samples: vec![0.25; 480],
+                captured_through: at,
+            });
+        };
+        let sends = || {
+            std::iter::from_fn(|| input.try_recv_event())
+                .filter(|event| matches!(event, DictationAudioEvent::SendPhrase { .. }))
+                .count()
+        };
+        for (i, enabled) in [false, true, true, false].into_iter().enumerate() {
+            crate::labs::apply(&crate::app_settings::LabsSettings {
+                send_phrase: enabled,
+                send_phrase_text: "Launch".into(),
+                ..Default::default()
+            });
+            let begin = capture_time() + Duration::from_millis(1020 * i as u64);
+            start(&mut owner, begin);
+            assert_eq!(sends(), 0, "discard stale events on the next capture");
+            chunk(&mut owner);
+            control(&mut owner, |reply| Command::BecomeIntentional {
+                at: begin + crate::dictation::MINIMUM_HOLD_DURATION,
+                reply,
+            });
+            for _ in 0..99 {
+                chunk(&mut owner);
+            }
+            let partials = commands
+                .try_iter()
+                .find_map(|command| match command {
+                    EngineCommand::Begin { partials, .. } => partials,
+                    _ => None,
+                })
+                .unwrap();
+            partials.publish(Partial {
+                stable: "Ready.".into(),
+                tentative: "Launch".into(),
+            });
+            chunk(&mut owner);
+            assert_eq!(sends(), 0);
+            partials.publish(Partial {
+                stable: "Ready. Launch!".into(),
+                tentative: String::new(),
+            });
+            chunk(&mut owner);
+            if i != 2 {
+                assert_eq!(sends(), usize::from(enabled));
+            }
+            control(&mut owner, |reply| Command::Cancel { reply });
+        }
+        crate::labs::apply(&Default::default());
     }
 
     #[test]

@@ -219,6 +219,9 @@ impl Feature {
             Self::CopyDictationAudio => {
                 "History entries with a kept recording gain Copy audio, and the menu bar or tray gains Copy last dictation audio: one file on the clipboard, ready to attach. Needs Keep recordings, and copies the kept audio without storing any itself"
             }
+            Self::SendPhrase => {
+                "End a shortcut dictation with this word or phrase to paste the rest and press Return. With live transcription, the phrase also stops recording"
+            }
             Self::StopPhrase => {
                 "Say a phrase at the end of a hands-free dictation to finish it; the phrase never reaches the pasted text"
             }

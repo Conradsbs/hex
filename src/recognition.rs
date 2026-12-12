@@ -1217,22 +1217,18 @@ pub fn listen(
                         );
                     }
                 }
-                // Labs › Stop phrase: the capture heard its phrase twice and
-                // ends as its shortcut's finishing press would.
-                DictationAudioEvent::StopPhrase { phrase, .. } => {
+                event @ (DictationAudioEvent::StopPhrase { .. }
+                | DictationAudioEvent::SendPhrase { .. }
+                | DictationAudioEvent::MaxDuration { .. }) => {
+                    let reason = match event {
+                        DictationAudioEvent::StopPhrase { phrase, .. } => {
+                            stop_phrase::Reason::Stop(phrase)
+                        }
+                        DictationAudioEvent::SendPhrase { .. } => stop_phrase::Reason::Send,
+                        _ => stop_phrase::Reason::Limit,
+                    };
                     stop_phrase::finish(
-                        phrase,
-                        &mut hotkeys,
-                        &input,
-                        &dictation_worker,
-                        &mut context,
-                        &mut events,
-                        indicator,
-                        release.capture,
-                    )?;
-                }
-                DictationAudioEvent::MaxDuration { .. } => {
-                    stop_phrase::finish_at_limit(
+                        reason,
                         &mut hotkeys,
                         &input,
                         &dictation_worker,

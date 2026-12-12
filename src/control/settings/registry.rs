@@ -1046,6 +1046,16 @@ pub(super) const KEYS: &[Key] = &[
          letters; \"stop dictation\" by default",
     ),
     key(
+        "labs.send_phrase",
+        Kind::Bool,
+        "Labs: a spoken command finishes shortcut dictation and sends Return after paste on macOS",
+    ),
+    key(
+        "labs.send_phrase_text",
+        Kind::Text,
+        "Labs: final word or phrase to remove and send with (default: Send the prompt)",
+    ),
+    key(
         "labs.signature",
         Kind::Bool,
         "Labs: every normal dictation is signed with labs.signature_text at the end, before it is \

@@ -1,5 +1,5 @@
 //! Strings for the fork's cloud speech models (AssemblyAI, xAI Grok), their
-//! API key rows, and Mute microphone in other apps. Kept beside the main
+//! API key rows, Mute microphone in other apps, and Send phrase. Kept beside the main
 //! table so it stays under the source cap.
 //!
 //! Not yet reviewed by native speakers, like their neighbouring tables.
@@ -7,6 +7,9 @@
 /// Columns: Polish, Chinese (Simplified), Japanese, German, Spanish, Ukrainian.
 #[rustfmt::skip]
 pub(super) const TRANSLATIONS: &[(&str, [&str; 6])] = &[
+    ("Send phrase", ["Fraza wysyłania", "发送短语", "送信フレーズ", "Sendesatz", "Frase de envío", "Фраза надсилання"]),
+    ("Say this at the end to stop dictation. Hex removes the phrase, pastes your text and presses Return.", ["Powiedz to na koniec dyktowania. Hex usunie frazę, wklei tekst i naciśnie Return.", "在末尾说出此短语即可结束听写。Hex 会移除该短语，粘贴文本并按下回车键。", "最後にこのフレーズを言うと音声入力が終了します。Hex はフレーズを取り除き、テキストを貼り付けて Return キーを押します。", "Sag das am Ende, um das Diktat zu beenden. Hex entfernt die Phrase, fügt den Text ein und drückt die Eingabetaste.", "Di esta frase al final para terminar el dictado. Hex la elimina, pega el texto y pulsa Retorno.", "Скажіть це наприкінці диктування. Hex видалить фразу, вставить текст і натисне Return."]),
+    ("Enter a word or phrase.", ["Wpisz słowo lub frazę.", "请输入一个词或短语。", "単語またはフレーズを入力してください。", "Gib ein Wort oder eine Phrase ein.", "Introduce una palabra o frase.", "Введіть слово або фразу."]),
     ("Mute microphone in other apps", ["Wycisz mikrofon w innych aplikacjach", "在其他应用中静音麦克风", "他のアプリのマイクをミュート", "Mikrofon in anderen Apps stummschalten", "Silenciar el micrófono en otras apps", "Вимикати мікрофон в інших застосунках"]),
     ("Use Hex Microphone in your call for reliable muting", ["Aby skutecznie wyciszać mikrofon, wybierz Hex Microphone w aplikacji do rozmów", "在通话中选择 Hex Microphone 以确保静音", "確実にミュートするには通話で Hex Microphone を選択してください", "Für zuverlässiges Stummschalten im Anruf Hex Microphone wählen", "Elige Hex Microphone en la llamada para silenciar el micrófono de forma fiable", "Для надійного вимкнення звуку виберіть Hex Microphone під час виклику"]),
     ("Calls may hear you if macOS can’t reserve the mic", ["Jeśli macOS nie zarezerwuje mikrofonu, rozmówcy mogą Cię słyszeć", "如果 macOS 无法独占麦克风，通话对方可能会听到你说话", "マイクを占有できない場合、通話相手に声が聞こえることがあります", "Ohne exklusiven Mikrofonzugriff kann man dich im Anruf hören", "Si macOS no reserva el micrófono, podrían oírte en la llamada", "Якщо macOS не зарезервує мікрофон, співрозмовники можуть вас чути"]),
@@ -31,6 +34,9 @@ pub(super) const TRANSLATIONS: &[(&str, [&str; 6])] = &[
 
 #[rustfmt::skip]
 pub(super) const FRENCH: &[(&str, &str)] = &[
+    ("Send phrase", "Phrase d’envoi"),
+    ("Say this at the end to stop dictation. Hex removes the phrase, pastes your text and presses Return.", "Dites cette phrase pour terminer la dictée. Hex la retire, colle le texte et appuie sur Retour."),
+    ("Enter a word or phrase.", "Saisissez un mot ou une phrase."),
     ("Mute microphone in other apps", "Couper le micro dans les autres apps"),
     ("Use Hex Microphone in your call for reliable muting", "Pour une coupure fiable, choisissez Hex Microphone dans votre appel"),
     ("Calls may hear you if macOS can’t reserve the mic", "Sans accès exclusif au micro, vos interlocuteurs peuvent vous entendre"),
@@ -55,6 +61,9 @@ pub(super) const FRENCH: &[(&str, &str)] = &[
 
 #[rustfmt::skip]
 pub(super) const PORTUGUESE: &[(&str, &str)] = &[
+    ("Send phrase", "Frase de envio"),
+    ("Say this at the end to stop dictation. Hex removes the phrase, pastes your text and presses Return.", "Diga esta frase no final para encerrar o ditado. O Hex a remove, cola o texto e pressiona Return."),
+    ("Enter a word or phrase.", "Digite uma palavra ou frase."),
     ("Mute microphone in other apps", "Silenciar o microfone em outros apps"),
     ("Use Hex Microphone in your call for reliable muting", "Para silenciar com segurança, escolha Hex Microphone na chamada"),
     ("Calls may hear you if macOS can’t reserve the mic", "Se o macOS não reservar o microfone, a chamada pode ouvir você"),
@@ -79,6 +88,9 @@ pub(super) const PORTUGUESE: &[(&str, &str)] = &[
 
 #[rustfmt::skip]
 pub(super) const RUSSIAN: &[(&str, &str)] = &[
+    ("Send phrase", "Фраза отправки"),
+    ("Say this at the end to stop dictation. Hex removes the phrase, pastes your text and presses Return.", "Произнесите эту фразу в конце диктовки. Hex уберёт её, вставит текст и нажмёт Return."),
+    ("Enter a word or phrase.", "Введите слово или фразу."),
     ("Mute microphone in other apps", "Выключать микрофон в других приложениях"),
     ("Use Hex Microphone in your call for reliable muting", "Для надёжного отключения звука выберите Hex Microphone в приложении для звонков"),
     ("Calls may hear you if macOS can’t reserve the mic", "Если macOS не зарезервирует микрофон, собеседники могут вас услышать"),
@@ -103,6 +115,9 @@ pub(super) const RUSSIAN: &[(&str, &str)] = &[
 
 #[rustfmt::skip]
 pub(super) const HUNGARIAN: &[(&str, &str)] = &[
+    ("Send phrase", "Küldési kifejezés"),
+    ("Say this at the end to stop dictation. Hex removes the phrase, pastes your text and presses Return.", "Mondd ezt a diktálás végén. A Hex eltávolítja a kifejezést, beilleszti a szöveget, majd lenyomja az Entert."),
+    ("Enter a word or phrase.", "Adj meg egy szót vagy kifejezést."),
     ("Mute microphone in other apps", "Mikrofon némítása más appokban"),
     ("Use Hex Microphone in your call for reliable muting", "A biztos némításhoz válaszd a Hex Microphone bemenetet a hívásban"),
     ("Calls may hear you if macOS can’t reserve the mic", "Ha a macOS nem tudja lefoglalni a mikrofont, hallhatnak a hívásban"),
@@ -127,6 +142,9 @@ pub(super) const HUNGARIAN: &[(&str, &str)] = &[
 
 #[rustfmt::skip]
 pub(super) const TURKISH: &[(&str, &str)] = &[
+    ("Send phrase", "Gönderme ifadesi"),
+    ("Say this at the end to stop dictation. Hex removes the phrase, pastes your text and presses Return.", "Dikteyi bitirmek için sonda bu ifadeyi söyleyin. Hex ifadeyi kaldırır, metni yapıştırır ve Return tuşuna basar."),
+    ("Enter a word or phrase.", "Bir kelime veya ifade girin."),
     ("Mute microphone in other apps", "Diğer uygulamalarda mikrofonu sessize al"),
     ("Use Hex Microphone in your call for reliable muting", "Güvenilir sessize alma için aramada Hex Microphone’u seçin"),
     ("Calls may hear you if macOS can’t reserve the mic", "macOS mikrofonu ayıramazsa karşı taraf sizi duyabilir"),

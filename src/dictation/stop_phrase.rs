@@ -12,6 +12,12 @@ use super::voice_prompt::{trim_joining_end, words};
 
 /// The phrase Labs › Stop phrase ends a hands-free dictation with.
 pub const DEFAULT_PHRASE: &str = "stop dictation";
+pub const DEFAULT_SEND_PHRASE: &str = "Send the prompt";
+
+/// Send phrase allows a single word, unlike the hands-free stop command.
+pub(crate) fn send_phrase_problem(phrase: &str) -> Option<&'static str> {
+    (phrase.contains(['\n', '\r']) || words(phrase).is_empty()).then_some("Enter a word or phrase.")
+}
 
 /// Where the phrase starts in `text`, when its last words are the phrase's.
 fn trailing_start(text: &str, phrase: &str) -> Option<usize> {
@@ -80,6 +86,17 @@ impl Detector {
         Self::default()
     }
 
+    /// Only a committed suffix can stop a recording for Send phrase. The
+    /// inference worker checks the final transcript again before submitting.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn observe_send(&mut self, stable: &str, tentative: &str, phrase: &str) -> bool {
+        if self.fired || !tentative.trim().is_empty() || !ends_with_phrase(stable, phrase) {
+            return false;
+        }
+        self.fired = true;
+        true
+    }
+
     /// Reads one live partial: `stable` is what the model committed and
     /// `tentative` is its volatile hypothesis after it. Returns true once,
     /// when the committed words end with `phrase`, or when two consecutive
@@ -102,6 +119,20 @@ impl Detector {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn send_phrase_waits_for_a_committed_suffix_and_fires_once() {
+        let mut detector = Detector::new();
+        let phrase = DEFAULT_SEND_PHRASE;
+        for _ in 0..3 {
+            assert!(!detector.observe_send("Hello", "send the prompt", phrase));
+        }
+        assert!(!detector.observe_send("Hello send the prompt", "tomorrow", phrase));
+        assert!(!detector.observe_send("Hello send the prompt tomorrow", "", phrase));
+        assert!(detector.observe_send("Hello. SEND the prompt!", "", phrase));
+        assert!(!detector.observe_send("Hello. Send the prompt.", "", phrase));
+    }
 
     #[test]
     fn the_phrase_matches_the_last_words_in_any_case() {

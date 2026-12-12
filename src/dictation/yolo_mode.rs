@@ -83,6 +83,7 @@ impl Drop for ReturnWindow {
 #[derive(Clone, Copy, Debug)]
 #[cfg(target_os = "macos")]
 pub struct SendGate {
+    spoken: bool,
     escapes: &'static AtomicU64,
     seen: u64,
     /// When the shortcut was released: Return goes [`RETURN_DELAY`] after
@@ -105,6 +106,7 @@ impl SendGate {
         submitted_at: Instant,
     ) -> Self {
         Self {
+            spoken: false,
             escapes,
             seen: escapes.load(Ordering::Acquire),
             released_at,
@@ -112,15 +114,32 @@ impl SendGate {
         }
     }
 
+    /// Only the final, unprocessed transcript can request a spoken send.
+    /// A command alone must never submit a draft already in the target app.
+    pub fn strip_send_phrase(&mut self, raw: &mut String, phrase: &str) {
+        if let Some(prompt) = super::stop_phrase::strip_trailing(raw, phrase) {
+            self.spoken = prompt.chars().any(char::is_alphanumeric);
+            *raw = if self.spoken { prompt } else { String::new() };
+        }
+    }
+
+    pub fn spoken(self) -> bool {
+        self.spoken
+    }
+
     pub fn submitted_at(self) -> Instant {
         self.submitted_at
     }
 
     /// When Return may go after a paste whose ⌘V went at `pasted_at`: at
-    /// least `SETTLE` after it and no sooner than [`RETURN_DELAY`] after
-    /// the release.
+    /// least `SETTLE` after it. Automatic YOLO sends also wait for the
+    /// release window, while a spoken Send is an explicit request.
     pub fn send_at(self, pasted_at: Instant) -> Instant {
-        (self.released_at + RETURN_DELAY).max(pasted_at + SETTLE)
+        if self.spoken {
+            pasted_at + SETTLE
+        } else {
+            (self.released_at + RETURN_DELAY).max(pasted_at + SETTLE)
+        }
     }
 
     /// Whether an Escape came since submission, which keeps Return from

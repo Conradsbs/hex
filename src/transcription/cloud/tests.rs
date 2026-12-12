@@ -782,6 +782,87 @@ fn assert_live_transcription(
     assert_eq!(outcome.text, "Engine live stream works.");
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn send_phrase_stops_assemblyai_with_the_live_text_lab_off() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let mut ws = tungstenite::accept(stream).unwrap();
+        ws.send(Message::Text(r#"{"type":"Begin","id":"test"}"#.into()))
+            .unwrap();
+        while let Ok(msg) = ws.read() {
+            match msg {
+                Message::Binary(_) => {
+                    ws.send(Message::Text(r#"{"type":"Turn","transcript":"Plan a trip. Send the prompt.","turn_order":0,"end_of_turn":true}"#.into())).unwrap();
+                }
+                Message::Text(t) if t.as_str().contains("Terminate") => {
+                    for event in [
+                        r#"{"type":"Turn","transcript":"Plan a trip. Send the prompt.","turn_order":0,"end_of_turn":true,"turn_is_formatted":true}"#,
+                        r#"{"type":"Termination","audio_duration_seconds":0.1}"#,
+                    ] {
+                        ws.send(Message::Text(event.into())).unwrap();
+                    }
+                    break;
+                }
+                Message::Close(_) => break,
+                _ => {}
+            }
+        }
+    });
+    let store = MemorySecretStore::with_key(CloudProvider::AssemblyAi, "assembly_engine_fake");
+    let selection = TranscriptionSelection {
+        model: TranscriptionModelId::AssemblyAiStreaming,
+        language: "en".into(),
+    };
+    let endpoints = CloudEndpoints {
+        assemblyai_ws: format!("ws://{addr}/v3/ws"),
+        ..Default::default()
+    };
+    let labs = crate::app_settings::LabsSettings {
+        send_phrase: true,
+        ..Default::default()
+    };
+    crate::labs::apply(&labs);
+    assert!(!crate::labs::live_text());
+    let cloud = CloudTranscriber::load_for_test(&selection, endpoints, store).unwrap();
+    let local = crate::transcription::WarmTranscriber::serving(
+        crate::transcription::Transcriber::Cloud(cloud),
+    );
+    let engine = TranscriptionEngine::start(local).unwrap();
+    let mut live = engine.begin().unwrap();
+    let mut detector = crate::dictation::stop_phrase::Detector::new();
+    live.feed(&vec![0.1_f32; 1600]);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(p) = live.take_partial()
+            && detector.observe_send(&p.stable, &p.tentative, &crate::labs::send_phrase_text())
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the command should finish the live stream"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+    let pending = engine
+        .finish_with(
+            Some(live),
+            vec![0.1_f32; 1600],
+            Box::new(|_, _| Err("unexpected second transcription".into())),
+        )
+        .unwrap();
+    let mut text = pending.wait().unwrap().text;
+    let mut gate = crate::dictation::yolo_mode::SendGate::open_at(Instant::now());
+    gate.strip_send_phrase(&mut text, &labs.send_phrase_text);
+    assert!(gate.spoken());
+    assert_eq!(text, "Plan a trip.");
+    server.join().unwrap();
+    crate::labs::apply(&Default::default());
+}
+
 #[test]
 fn websocket_connect_gives_up_on_a_server_that_never_answers() {
     // A captive portal or stalled proxy: TCP connects, the upgrade never

@@ -145,6 +145,9 @@ pub(super) struct Store {
     pub(super) stop_phrase: TextEdit,
     /// Whether `stop_phrase` started from the saved phrase.
     pub(super) stop_phrase_synced: bool,
+    pub(super) send_phrase: TextEdit,
+    /// Whether `send_phrase` started from the saved phrase.
+    pub(super) send_phrase_synced: bool,
     /// Labs › Signature's line while it's on: a draft, so invalid text stays
     /// in its field instead of replacing the saved signature.
     pub(super) signature: TextEdit,
@@ -173,6 +176,7 @@ pub(super) struct Store {
 pub(super) struct LabDrafts {
     phrase: bool,
     stop_phrase: bool,
+    send_phrase: bool,
     signature: bool,
     clipboard_phrase: bool,
 }
@@ -250,6 +254,42 @@ impl Store {
         }
         let draft = self.stop_phrase.text.trim();
         !draft.is_empty() && draft != settings.labs.stop_phrase_text
+    }
+
+    /// Starts Send phrase's field at `saved` when Labs opens or its lab turns
+    /// on.
+    pub(super) fn sync_send_phrase(&mut self, saved: &str) {
+        self.send_phrase = TextEdit::new(saved.to_owned());
+        self.send_phrase_synced = true;
+    }
+
+    /// Adopts a phrase another writer saved, unless the field holds an
+    /// unsaved draft.
+    pub(super) fn rebase_send_phrase(&mut self, before: &str, after: &str) {
+        if !self.send_phrase_synced {
+            self.sync_send_phrase(after);
+        } else {
+            rebase_field(&mut self.send_phrase, before, after);
+        }
+    }
+
+    /// The phrase Send phrase's `settings` should hold: the draft when it
+    /// passes validation. An invalid draft never replaces the saved phrase.
+    pub(super) fn project_send_phrase(&self, settings: &mut crate::app_settings::AppSettings) {
+        let draft = self.send_phrase.text.trim();
+        if crate::dictation::stop_phrase::send_phrase_problem(draft).is_none() {
+            settings.labs.send_phrase_text = draft.to_owned();
+        }
+    }
+
+    /// Whether Send phrase's field holds typing the saved settings don't
+    /// have. A lab that's off has no draft to keep.
+    pub(super) fn send_phrase_dirty(&self, settings: &crate::app_settings::AppSettings) -> bool {
+        if !settings.labs.send_phrase {
+            return false;
+        }
+        let draft = self.send_phrase.text.trim();
+        !draft.is_empty() && draft != settings.labs.send_phrase_text
     }
 
     /// Starts Signature's field at `saved` when Labs opens or its lab turns
@@ -342,6 +382,7 @@ impl Store {
     pub(super) fn project(&self, settings: &mut crate::app_settings::AppSettings) {
         self.project_phrase(settings);
         self.project_stop_phrase(settings);
+        self.project_send_phrase(settings);
         self.project_signature(settings);
         self.project_clipboard_phrase(settings);
     }
@@ -351,6 +392,7 @@ impl Store {
         LabDrafts {
             phrase: self.phrase_dirty(settings),
             stop_phrase: self.stop_phrase_dirty(settings),
+            send_phrase: self.send_phrase_dirty(settings),
             signature: self.signature_dirty(settings),
             clipboard_phrase: self.clipboard_phrase_dirty(settings),
         }
@@ -367,6 +409,7 @@ impl Store {
         let LabDrafts {
             phrase,
             stop_phrase,
+            send_phrase,
             signature,
             clipboard_phrase,
         } = drafts;
@@ -379,6 +422,11 @@ impl Store {
             self.sync_stop_phrase(&after.stop_phrase_text);
         } else if !stop_phrase && after.stop_phrase_text != before.stop_phrase_text {
             self.rebase_stop_phrase(&before.stop_phrase_text, &after.stop_phrase_text);
+        }
+        if after.send_phrase != before.send_phrase {
+            self.sync_send_phrase(&after.send_phrase_text);
+        } else if !send_phrase && after.send_phrase_text != before.send_phrase_text {
+            self.rebase_send_phrase(&before.send_phrase_text, &after.send_phrase_text);
         }
         if after.signature != before.signature {
             self.sync_signature(&after.signature_text);
@@ -404,6 +452,7 @@ impl Store {
     ) {
         self.rebase_phrase(&before.voice_prompt_phrase, &after.voice_prompt_phrase);
         self.rebase_stop_phrase(&before.stop_phrase_text, &after.stop_phrase_text);
+        self.rebase_send_phrase(&before.send_phrase_text, &after.send_phrase_text);
         self.rebase_signature(&before.signature_text, &after.signature_text);
         self.rebase_clipboard_phrase(&before.clipboard_phrase_text, &after.clipboard_phrase_text);
     }
@@ -490,6 +539,8 @@ pub(super) fn open(ui: &mut Ui, tx: &mut Tx) {
         .sync_phrase(&ui.settings.labs.voice_prompt_phrase);
     ui.lab_store
         .sync_stop_phrase(&ui.settings.labs.stop_phrase_text);
+    ui.lab_store
+        .sync_send_phrase(&ui.settings.labs.send_phrase_text);
     ui.lab_store
         .sync_signature(&ui.settings.labs.signature_text);
     ui.lab_store
@@ -692,6 +743,9 @@ fn rows(ui: &Ui) -> Vec<Row> {
     });
     rows.push(row(Feature::FasterLiveText, None));
     rows.push(row(Feature::StopPhrase, None));
+    if caps.os == super::platform::Os::Macos {
+        rows.push(row(Feature::SendPhrase, None));
+    }
     if caps.os == super::platform::Os::Linux && ui.platform.wayland {
         let live_typing = row(Feature::LiveTyping, Some(&KEYBOARD));
         // An organization's lock and its note already say why the switch is
@@ -1218,6 +1272,10 @@ fn flip(ui: &mut Ui, lab: Lab) {
             let saved = ui.settings.labs.stop_phrase_text.clone();
             ui.lab_store.sync_stop_phrase(&saved);
         }
+        Feature::SendPhrase => {
+            let saved = ui.settings.labs.send_phrase_text.clone();
+            ui.lab_store.sync_send_phrase(&saved);
+        }
         // Its line field starts at the saved signature, and an invalid draft
         // leaves with its lab.
         Feature::Signature => {
@@ -1336,6 +1394,7 @@ fn extras(ui: &Ui, p: Paint, entry: &Row, layer: &mut Vec<El>) -> Option<El> {
         ),
         Lab::Feature(Feature::VoicePrompt) => Some(voice_prompt::body(ui, p)),
         Lab::Feature(Feature::StopPhrase) => Some(stop_phrase::body(ui, p)),
+        Lab::Feature(Feature::SendPhrase) => Some(stop_phrase::send_body(ui, p)),
         Lab::Feature(Feature::Signature) => Some(signature::body(ui, p)),
         Lab::Feature(Feature::ClipboardPhrase) => Some(clipboard_phrase::body(ui, p)),
         Lab::Feature(Feature::Translate) => Some(translate::body(ui, p, layer)),
@@ -1514,9 +1573,10 @@ mod tests {
     fn a_lab_field_keeps_focus_through_its_draft_saves() {
         type Field = fn(&mut Store) -> &mut TextEdit;
         type Saved = fn(&crate::app_settings::LabsSettings) -> &str;
-        let fields: [(Field, Saved); 4] = [
+        let fields: [(Field, Saved); 5] = [
             (|s| &mut s.phrase, |l| &l.voice_prompt_phrase),
             (|s| &mut s.stop_phrase, |l| &l.stop_phrase_text),
+            (|s| &mut s.send_phrase, |l| &l.send_phrase_text),
             (|s| &mut s.signature, |l| &l.signature_text),
             (|s| &mut s.clipboard_phrase, |l| &l.clipboard_phrase_text),
         ];
@@ -1524,12 +1584,14 @@ mod tests {
             let mut settings = crate::app_settings::AppSettings::default();
             settings.labs.voice_prompt = true;
             settings.labs.stop_phrase = true;
+            settings.labs.send_phrase = true;
             settings.labs.signature = true;
             settings.labs.clipboard_phrase = true;
             let mut ui = Ui::with(settings, super::super::Service::Fixture(Vec::new()));
             let labs = ui.settings.labs.clone();
             ui.lab_store.sync_phrase(&labs.voice_prompt_phrase);
             ui.lab_store.sync_stop_phrase(&labs.stop_phrase_text);
+            ui.lab_store.sync_send_phrase(&labs.send_phrase_text);
             ui.lab_store.sync_signature(&labs.signature_text);
             ui.lab_store
                 .sync_clipboard_phrase(&labs.clipboard_phrase_text);

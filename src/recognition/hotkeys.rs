@@ -247,6 +247,16 @@ impl Hotkeys {
         Some((shortcut, action))
     }
 
+    /// Raw and print captures keep all spoken words and never submit.
+    pub(super) fn finish_spoken_send(&mut self) -> Option<(Shortcut, HotkeyAction)> {
+        let active = self.active.as_ref()?;
+        if active.raw || active.print.is_some() {
+            return None;
+        }
+        let shortcut = active.shortcut;
+        Some((shortcut, self.machine_mut(shortcut)?.finish_spoken_send()?))
+    }
+
     /// The cancel shortcut of the recording that takes one, for the tap to
     /// keep from the app in front.
     pub(super) fn recording_cancel(&self) -> Option<crate::app_settings::RuntimeHotkey> {
@@ -700,6 +710,41 @@ mod tests {
             DictationHotkey::new(base, true, option),
             DictationHotkey::new(base, false, RuntimeHotkey::default()),
         )
+    }
+
+    #[test]
+    fn spoken_send_finishes_held_or_locked_once_and_leaves_raw_alone() {
+        let mut keys = hotkeys();
+        let base = CaptureInstant::ZERO;
+        let option = InputEvent::Flags(crate::app_settings::OPTION_KEY_MASK);
+        let shortcut = Shortcut::Dictation;
+        assert_eq!(
+            keys.process(option, base),
+            [(shortcut, HotkeyAction::Start)]
+        );
+        keys.resolve_action(shortcut, HotkeyAction::Start);
+        assert!(keys.finish_hands_free().is_none());
+        assert_eq!(
+            keys.finish_spoken_send(),
+            Some((shortcut, HotkeyAction::Finish))
+        );
+        keys.resolve_action(shortcut, HotkeyAction::Finish);
+        assert!(keys.finish_spoken_send().is_none());
+        assert!(
+            keys.process(InputEvent::Flags(0), base + Duration::from_secs(2))
+                .is_empty()
+        );
+        assert!(keys.dictation.lock());
+        keys.begin_capture(shortcut, false);
+        assert_eq!(
+            keys.finish_spoken_send(),
+            Some((shortcut, HotkeyAction::Finish))
+        );
+        assert!(keys.finish_spoken_send().is_none());
+        assert!(keys.dictation.lock());
+        keys.begin_capture(shortcut, true);
+        assert!(keys.finish_spoken_send().is_none());
+        assert!(keys.any_recording());
     }
 
     /// The tap keeps the recording's own cancel key: Toggle's while a toggled
