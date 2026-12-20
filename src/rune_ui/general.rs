@@ -257,7 +257,9 @@ fn basics_rows(ui: &Ui, p: Paint, layer: &mut Vec<El>) -> Vec<CardRow> {
         )
         .into(),
     );
-    if let Some(provider) = model.runtime.cloud_provider() {
+    if !rows_v2(ui)
+        && let Some(provider) = model.runtime.cloud_provider()
+    {
         rows.push(cloud_keys::inline_row(ui, p, provider));
     }
     rows

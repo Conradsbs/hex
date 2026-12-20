@@ -280,6 +280,37 @@ fn general(ui: &Ui, c: &mut Catalog) {
     }
     c.add(g, "transcription", None, tr_both("Speech model"))
         .keywords("model whisper parakeet transcription engine download");
+    if !general::rows_v2(ui)
+        && let Some(provider) =
+            crate::transcription::models::definition(ui.settings.transcription.model)
+                .runtime
+                .cloud_provider()
+    {
+        match provider {
+            crate::transcription::cloud::CloudProvider::AssemblyAi => {
+                c.add(
+                    g,
+                    "cloud-api-key-inline-assemblyai",
+                    None,
+                    tr_both("AssemblyAI API key"),
+                )
+                .about(tr(
+                    "Cloud speech-to-text API key for AssemblyAI Streaming v3",
+                ))
+                .keywords("cloud stt api key assemblyai streaming");
+            }
+            crate::transcription::cloud::CloudProvider::XaiGrok => {
+                c.add(
+                    g,
+                    "cloud-api-key-inline-xai-grok",
+                    None,
+                    tr_both("xAI Grok API key"),
+                )
+                .about(tr("Cloud speech-to-text API key for xAI Grok STT"))
+                .keywords("cloud stt api key xai grok");
+            }
+        }
+    }
     c.add(
         g,
         crate::rune_ui::agent_card::Prompt::ALL[0].key(),
