@@ -376,12 +376,24 @@ fn general(ui: &Ui, c: &mut Catalog) {
     c.add(g, "indicator", dictation, tr_both("Recording indicator"))
         .about(tr("Dictation HUD"))
         .keywords("hud overlay pill waveform position bottom top");
-    c.add(g, "cloud-api-key-assemblyai", dictation, tr_both("AssemblyAI API key"))
-        .about(tr("Cloud speech-to-text API key for AssemblyAI Streaming v3"))
-        .keywords("cloud stt api key assemblyai streaming");
-    c.add(g, "cloud-api-key-xai-grok", dictation, tr_both("xAI Grok API key"))
-        .about(tr("Cloud speech-to-text API key for xAI Grok STT"))
-        .keywords("cloud stt api key xai grok");
+    c.add(
+        g,
+        "cloud-api-key-assemblyai",
+        dictation,
+        tr_both("AssemblyAI API key"),
+    )
+    .about(tr(
+        "Cloud speech-to-text API key for AssemblyAI Streaming v3",
+    ))
+    .keywords("cloud stt api key assemblyai streaming");
+    c.add(
+        g,
+        "cloud-api-key-xai-grok",
+        dictation,
+        tr_both("xAI Grok API key"),
+    )
+    .about(tr("Cloud speech-to-text API key for xAI Grok STT"))
+    .keywords("cloud stt api key xai grok");
     if caps.terminal_paste {
         c.add(
             g,

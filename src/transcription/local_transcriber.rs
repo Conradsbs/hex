@@ -995,7 +995,7 @@ impl LocalTranscriber {
             }
         };
         // The GPU failed during that run and this model reloaded on the CPU.
-        if gpu.gpu.is_none() {
+        if gpu.gpu().is_none() {
             return gpu;
         }
         if check_canceled(canceled).is_err() {

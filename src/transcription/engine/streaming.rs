@@ -1013,6 +1013,7 @@ impl Worker {
                     Ok(text) => job.finish(Ok(Transcribed {
                         model: model_id(model),
                         language: None,
+                        ocr_prompt: None,
                         text,
                         source: Source::Stream,
                         finish_ms: started.elapsed().as_millis() as u64,
