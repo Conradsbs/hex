@@ -13,7 +13,7 @@ use crate::audio::voice_filter::{
 };
 
 const HEX_MICROPHONE_NAME: &str = "Hex Microphone";
-const HEX_MICROPHONE_UID: &str = "anomaly.hex.microphone";
+pub(crate) const HEX_MICROPHONE_UID: &str = "anomaly.hex.microphone";
 const HEX_MICROPHONE_SINK_NAME: &str = "Hex Microphone (Internal Sink)";
 const HEX_MICROPHONE_SINK_UID: &str = "anomaly.hex.microphone.sink";
 const HEX_MICROPHONE_SAMPLE_RATE: u32 = 48_000;
@@ -177,6 +177,23 @@ impl HexMicRingBuffer {
 
 static CAPTURE_RING: HexMicRingBuffer = HexMicRingBuffer::new();
 static SINK_STREAMING: AtomicBool = AtomicBool::new(false);
+static SILENCED_FOR_MIC_MUTE: AtomicBool = AtomicBool::new(false);
+
+/// Forces Hex Microphone's virtual sink to emit pure silence while Hex is
+/// using it as a fallback system default input during dictation.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn set_silenced_for_mic_mute(silent: bool) {
+    SILENCED_FOR_MIC_MUTE.store(silent, Ordering::Release);
+}
+
+fn virtual_mic_muted() -> bool {
+    #[cfg(target_os = "macos")]
+    if crate::audio::recording_environment::private_recording_active() {
+        return true;
+    }
+    SILENCED_FOR_MIC_MUTE.load(Ordering::Acquire)
+}
+
 static SUPERVISOR_STARTED: AtomicBool = AtomicBool::new(false);
 static SERVICE_HOSTED: AtomicBool = AtomicBool::new(false);
 static PENDING_ENGINE_SWAP: AtomicBool = AtomicBool::new(false);
@@ -371,6 +388,11 @@ impl Drop for Dictation {
 /// filters the microphone audio queued in the ring.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 fn render(engine: &mut HexMicEngine, out: &mut [f32]) {
+    if virtual_mic_muted() {
+        CAPTURE_RING.clear();
+        out.fill(0.0);
+        return;
+    }
     if PENDING_ENGINE_SWAP.load(Ordering::Acquire)
         && let Ok(mut guard) = pending_engine_lock().try_lock()
     {
@@ -383,6 +405,9 @@ fn render(engine: &mut HexMicEngine, out: &mut [f32]) {
     engine.set_dictating(dictating());
     CAPTURE_RING.pop_slice(out);
     engine.process_in_place(out);
+    if virtual_mic_muted() {
+        out.fill(0.0);
+    }
 }
 
 /// One microphone stream's connection to Hex Microphone. Every capture stream
@@ -430,11 +455,29 @@ impl CaptureFeed {
     pub fn push(&mut self, samples: &[f32]) {
         let sink_active = SINK_STREAMING.load(Ordering::Relaxed);
         let demo_recording = DEMO_RECORDING_ACTIVE.load(Ordering::Relaxed);
-        self.push_to(
+        self.push_unmuted(
             sink_active.then_some(&CAPTURE_RING),
             demo_recording,
             samples,
+            virtual_mic_muted(),
         );
+    }
+
+    // Suppress at ingress as well as output. If the call stops pulling frames
+    // while muted, no part of the dictation may be queued for its first pull
+    // after unmute. Reset resampling history across the gap.
+    fn push_unmuted(
+        &mut self,
+        ring: Option<&HexMicRingBuffer>,
+        demo: bool,
+        samples: &[f32],
+        muted: bool,
+    ) {
+        if muted {
+            self.push_to(None, false, &[]);
+        } else {
+            self.push_to(ring, demo, samples);
+        }
     }
 
     fn push_to(&mut self, ring: Option<&HexMicRingBuffer>, demo: bool, samples: &[f32]) {
@@ -1455,6 +1498,27 @@ mod pipewire_source;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn private_dictation_never_queues_audio_when_the_call_stops_pulling() {
+        for rate in [24_000, 48_000] {
+            let ring = HexMicRingBuffer::new();
+            let (mut feed, switch) = capture_feed(rate);
+            switch.set(true);
+            feed.push_unmuted(Some(&ring), false, &[0.25; 240], false);
+            assert!(ring.queued_frames() > 0);
+            ring.clear();
+            for _ in 0..100 {
+                feed.push_unmuted(Some(&ring), false, &[0.875; 240], true);
+            }
+            assert_eq!(ring.queued_frames(), 0);
+            feed.push_unmuted(Some(&ring), false, &[-0.125; 240], false);
+            let mut out = [0.0; 512];
+            let n = ring.pop_slice(&mut out);
+            assert!(n > 0);
+            assert!(out[..n].iter().all(|v| *v == -0.125));
+        }
+    }
 
     #[test]
     fn ring_buffer_transfers_samples_and_handles_underflow_and_overflow() {

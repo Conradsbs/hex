@@ -150,16 +150,44 @@ pub fn init_process_logging(shutdown: &'static AtomicBool) -> Result<PathBuf> {
     let log_dir = logs_dir()?;
     create_private_dir(&log_dir)?;
     let process_log = open_private_append(&log_dir.join("process.log"))?;
-    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("hex=info"));
-    tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_writer(std::io::stderr.and(Mutex::new(process_log)))
-        .init();
+    {
+        use tracing_subscriber::Layer as _;
+        use tracing_subscriber::layer::SubscriberExt as _;
+        use tracing_subscriber::util::SubscriberInitExt as _;
+        tracing_subscriber::registry()
+            .with(
+                tracing_subscriber::fmt::layer()
+                    .with_writer(std::io::stderr.and(Mutex::new(process_log)))
+                    .with_filter(process_log_filter(
+                        tracing_subscriber::EnvFilter::try_from_default_env().ok(),
+                    ))
+                    .with_filter(tracing_subscriber::filter::filter_fn(keeps_secrets_out)),
+            )
+            .init();
+    }
     log_panics();
     crate::desktop::log_trim::start(&log_dir);
     ctrlc::set_handler(|| shutdown.store(true, Ordering::Relaxed))?;
     Ok(log_dir)
+}
+
+/// `RUST_LOG`'s filter, else `hex=info`.
+fn process_log_filter(
+    from_env: Option<tracing_subscriber::EnvFilter>,
+) -> tracing_subscriber::EnvFilter {
+    from_env.unwrap_or_else(|| tracing_subscriber::EnvFilter::new("hex=info"))
+}
+
+/// Whether a record may reach `process.log`, whatever `RUST_LOG` asks for:
+/// tungstenite's and ureq's (`ureq`, `ureq_proto`) debug and trace records
+/// carry request headers, the cloud API key's `Authorization` included, and
+/// the raw audio and transcript payloads, and `process.log` is kept.
+fn keeps_secrets_out(metadata: &tracing::Metadata<'_>) -> bool {
+    let target = metadata.target();
+    let carries_wire_data = ["tungstenite", "ureq"]
+        .iter()
+        .any(|crate_name| target.starts_with(crate_name));
+    !carries_wire_data || *metadata.level() <= tracing::Level::INFO
 }
 
 /// Records every panic in `process.log` before the installed report runs.
@@ -387,5 +415,60 @@ mod tests {
             "{}",
             dir.display()
         );
+    }
+
+    #[test]
+    fn the_process_log_never_carries_the_websocket_handshake_request() {
+        use std::io::Write as _;
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Clone, Default)]
+        struct Captured(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Captured {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let captured = Captured::default();
+        let writer = captured.clone();
+        use tracing_subscriber::Layer as _;
+        use tracing_subscriber::layer::SubscriberExt as _;
+        // Even with tungstenite asked for at trace by name, as a debugging
+        // RUST_LOG would.
+        let subscriber = tracing_subscriber::registry().with(
+            tracing_subscriber::fmt::layer()
+                .with_writer(move || writer.clone())
+                .with_filter(super::process_log_filter(Some(
+                    tracing_subscriber::EnvFilter::new(
+                        "trace,tungstenite::handshake::client=trace,tungstenite::protocol=trace,ureq_proto=trace",
+                    ),
+                )))
+                .with_filter(tracing_subscriber::filter::filter_fn(
+                    super::keeps_secrets_out,
+                )),
+        );
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::trace!(target: "tungstenite::protocol", "Received frame: sk-sentinel-audio");
+            tracing::trace!(
+                target: "ureq_proto::client",
+                "authorization: Bearer sk-sentinel-rest"
+            );
+            tracing::trace!(
+                target: "tungstenite::handshake::client",
+                "Request: \"GET /v1/stt HTTP/1.1\\r\\nauthorization: Bearer sk-sentinel-key\""
+            );
+            tracing::trace!(target: "hex", "still traced");
+        });
+        let _ = std::io::stdout().flush();
+        let log = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+        assert!(!log.contains("sk-sentinel-key"), "{log}");
+        assert!(!log.contains("sk-sentinel-audio"), "{log}");
+        assert!(!log.contains("sk-sentinel-rest"), "{log}");
+        assert!(log.contains("still traced"), "{log}");
     }
 }

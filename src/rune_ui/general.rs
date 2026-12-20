@@ -28,6 +28,7 @@ use crate::desktop::onboarding::PermissionKind;
 use crate::transcription::models as transcription_models;
 
 pub(in crate::rune_ui) mod chinese;
+mod cloud_keys;
 mod model_switch;
 pub(in crate::rune_ui) mod my_languages;
 mod page;
@@ -38,9 +39,23 @@ mod shortcuts;
 #[cfg(target_os = "macos")]
 mod extra_shortcuts;
 
+pub(super) use self::cloud_keys::{CloudKeyEditor, refresh_cloud_key_flags};
 pub(super) use self::page::{pane, shows_keep_audio};
 pub(super) use self::page_v2::{rows_v2, search_copy, search_group, v2_copy};
 pub(super) use self::shortcuts::shortcut_rows;
+
+pub(super) fn mic_mute_help(ui: &Ui) -> &'static str {
+    if ui
+        .platform
+        .hex_microphone
+        .as_ref()
+        .is_some_and(|mic| mic.driver_loaded)
+    {
+        tr("Use Hex Microphone in your call for reliable muting")
+    } else {
+        tr("Calls may hear you if macOS can’t reserve the mic")
+    }
+}
 
 // ---------------------------------------------------------------------------
 // The basics
@@ -170,12 +185,21 @@ fn basics_rows(ui: &Ui, p: Paint, layer: &mut Vec<El>) -> Vec<CardRow> {
         Some(transcription_models::ModelPreparationStage::Loading) => Some(tr("Loading model")),
         _ => None,
     };
-    let (description, control) = match (missing_model(ui), checking) {
-        (Some(_), Some(label)) => (Some((label.to_string(), p.muted())), picker_button),
+    let (description, control) = match (model.runtime.cloud_provider(), missing_model(ui), checking)
+    {
+        (Some(provider), Some(_), _) => (
+            Some((provider.missing_key_error(), p.danger())),
+            picker_button,
+        ),
+        (Some(provider), None, _) if !cloud_keys::has_key(ui, provider) && !ui.live() => (
+            Some((provider.missing_key_error(), p.danger())),
+            picker_button,
+        ),
+        (_, Some(_), Some(label)) => (Some((label.to_string(), p.muted())), picker_button),
         // Hex can't listen without the selected model: say so, with the
         // download's progress, or Download and Add model file… when none
         // runs, as after Continue without a model (#894).
-        (Some(progress), _) => {
+        (_, Some(progress), _) => {
             let description = match (
                 progress.downloading,
                 super::model_import::download_failure(ui),
@@ -219,7 +243,7 @@ fn basics_rows(ui: &Ui, p: Paint, layer: &mut Vec<El>) -> Vec<CardRow> {
             };
             (Some(description), controls.child(picker_button))
         }
-        (None, _) => (s::transcription_status(ui, p), picker_button),
+        (_, None, _) => (s::transcription_status(ui, p), picker_button),
     };
 
     rows.push(
@@ -233,6 +257,9 @@ fn basics_rows(ui: &Ui, p: Paint, layer: &mut Vec<El>) -> Vec<CardRow> {
         )
         .into(),
     );
+    if let Some(provider) = model.runtime.cloud_provider() {
+        rows.push(cloud_keys::inline_row(ui, p, provider));
+    }
     rows
 }
 
@@ -835,6 +862,7 @@ fn dictation(ui: &Ui, p: Paint, layer: &mut Vec<El>) -> Vec<CardRow> {
     if ui.platform.caps.os != super::platform::Os::Macos {
         rows.push(speech_engine_row(ui, p, layer));
     }
+    rows.extend(cloud_keys::rows(ui, p));
     if v2 {
         rows.push(page_v2::indicator_row(ui, p, layer));
         return rows;
@@ -953,6 +981,23 @@ fn audio(ui: &Ui, p: Paint, layer: &mut Vec<El>) -> Vec<CardRow> {
         && settings.recording_audio_behavior == RecordingAudioBehavior::PauseMedia
     {
         rows.extend(pause_browser_rows(ui, p).into_iter().map(CardRow::from));
+    }
+    if ui.platform.caps.os == super::platform::Os::Macos {
+        rows.push(
+            icon_toggle_row(
+                p,
+                "mute-other-apps-mic",
+                &MIC,
+                tr("Mute microphone in other apps"),
+                mic_mute_help(ui),
+                settings.mute_other_apps_mic_while_dictating,
+                |ui: &mut Ui| {
+                    let enabled = !ui.settings.mute_other_apps_mic_while_dictating;
+                    ui.update(|settings| settings.mute_other_apps_mic_while_dictating = enabled);
+                },
+            )
+            .into(),
+        );
     }
     rows
 }

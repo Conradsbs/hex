@@ -24,6 +24,7 @@ mod cleanup;
 mod cleanup_language;
 mod clipboard_phrase;
 mod clock;
+mod cloud_stt;
 mod cohere_v2;
 mod compositor_shortcuts;
 mod confirm_cancel;
@@ -421,6 +422,7 @@ pub(super) fn all_translations() -> impl Iterator<Item = &'static (&'static str,
         hide_unanswered_invites::TRANSLATIONS,
         translate_lab::TRANSLATIONS,
         local_ocr::TRANSLATIONS,
+        cloud_stt::TRANSLATIONS,
     ];
     TABLES.iter().flat_map(|table| table.iter())
 }
@@ -728,6 +730,7 @@ mod tests {
         include_str!("../rune_ui/general.rs"),
         include_str!("../rune_ui/general/chinese.rs"),
         include_str!("../rune_ui/general/extra_shortcuts.rs"),
+        include_str!("../rune_ui/general/cloud_keys.rs"),
         include_str!("../rune_ui/general/page.rs"),
         include_str!("../rune_ui/general/page_v2.rs"),
         include_str!("../rune_ui/find_popover.rs"),

@@ -209,6 +209,16 @@ fn prepare_selection(
     };
     (|| -> color_eyre::Result<()> {
         let model = crate::transcription::models::validate(selection)?;
+        if let Some(_provider) = model.runtime.cloud_provider() {
+            check_canceled()?;
+            ModelPreparationStage::Loading.store(stage);
+            #[cfg(target_os = "macos")]
+            warm_macos(selection)?;
+            #[cfg(not(target_os = "macos"))]
+            crate::transcription::cloud::require_api_key(_provider)
+                .map_err(|error| color_eyre::eyre::eyre!(error))?;
+            return check_canceled();
+        }
         if model.runtime.is_gguf() {
             if installed_only {
                 ModelPreparationStage::Verifying.store(stage);

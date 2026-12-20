@@ -91,6 +91,9 @@ enum Held {
     Audio {
         _guard: AudioBehaviorGuard,
     },
+    OtherAppsMic {
+        _guard: crate::audio::other_apps_mic_mute::NativeGuard,
+    },
 }
 
 fn hold_native(effect: Effect, report: Option<Sender<CaptureInstant>>) -> Held {
@@ -104,6 +107,9 @@ fn hold_native(effect: Effect, report: Option<Sender<CaptureInstant>>) -> Held {
         Effect::Mute => audio(RecordingAudioBehavior::Mute),
         Effect::Duck => audio(RecordingAudioBehavior::Duck),
         Effect::Pause => audio(RecordingAudioBehavior::PauseMedia),
+        Effect::MuteOtherAppsMic => Held::OtherAppsMic {
+            _guard: crate::audio::other_apps_mic_mute::start_native(true),
+        },
     }
 }
 
@@ -154,6 +160,7 @@ pub fn wait_until_restored(deadline: Duration) -> bool {
 
 impl RecordingEnvironmentController {
     pub fn start() -> Self {
+        crate::audio::other_apps_mic_mute::restore_on_launch_native();
         let (controller, restorer) = Self::with_environment_and_pause(hold_native, |held| {
             matches!(
                 held,
@@ -256,7 +263,11 @@ impl RecordingEnvironmentController {
             .unwrap_or_else(app_settings::recording_audio_behavior);
         #[cfg(not(test))]
         let behavior = app_settings::recording_audio_behavior();
-        self.begin_as(Hold::dictation(behavior), Some(report))
+        self.begin_as(
+            Hold::dictation(behavior)
+                .with_mute_other_apps_mic(app_settings::mute_other_apps_mic_while_dictating()),
+            Some(report),
+        )
     }
 
     fn begin_as(
@@ -264,6 +275,11 @@ impl RecordingEnvironmentController {
         hold: Hold,
         report: Option<Sender<CaptureInstant>>,
     ) -> RecordingEnvironmentSession {
+        // Mute the virtual path synchronously. A call may already be using
+        // Hex Microphone while the worker is still acquiring the real input.
+        if hold.mute_other_apps_mic {
+            PRIVATE_RECORDINGS.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        }
         if hold.dictation {
             INTENTIONAL_RECORDINGS.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         }
@@ -313,6 +329,9 @@ impl Drop for RecordingEnvironmentSession {
         if self.hold.dictation {
             INTENTIONAL_RECORDINGS.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
         }
+        if self.hold.mute_other_apps_mic {
+            PRIVATE_RECORDINGS.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+        }
         let command = EnvironmentCommand::Stop(self.hold, self.then.take());
         if let Err(mpsc::SendError(EnvironmentCommand::Stop(_, Some(then)))) =
             self.commands.send(command)
@@ -320,6 +339,12 @@ impl Drop for RecordingEnvironmentSession {
             then();
         }
     }
+}
+
+static PRIVATE_RECORDINGS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+pub(super) fn private_recording_active() -> bool {
+    PRIVATE_RECORDINGS.load(std::sync::atomic::Ordering::Acquire) > 0
 }
 
 static INTENTIONAL_RECORDINGS: std::sync::atomic::AtomicUsize =
@@ -717,9 +742,29 @@ mod tests {
             Hold {
                 dictation: true,
                 audio,
+                mute_other_apps_mic: false,
             },
             None,
         )
+    }
+
+    #[test]
+    fn overlapping_private_dictations_mute_once_and_restore_after_the_last() {
+        let (controller, events) = observed_controller();
+        let hold = Hold::dictation(DoNothing).with_mute_other_apps_mic(true);
+        let first = controller.begin_as(hold, None);
+        let second = controller.begin_as(hold, None);
+        assert_eq!(
+            settled(&controller, &events),
+            [Held(Sleep), Held(Effect::MuteOtherAppsMic)]
+        );
+        drop(first);
+        assert_eq!(settled(&controller, &events), []);
+        drop(second);
+        assert_eq!(
+            settled(&controller, &events),
+            [Restored(Sleep), Restored(Effect::MuteOtherAppsMic)]
+        );
     }
 
     #[test]

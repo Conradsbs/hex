@@ -1373,3 +1373,41 @@ fn a_model_switch_swap_saves_both_selections() {
     assert_eq!(reloaded.transcription, saved.transcription);
     assert_eq!(reloaded.model_switch_other, saved.model_switch_other);
 }
+
+#[test]
+fn legacy_cloud_settings_survive_load_save_and_reopen() {
+    for (model, language, mute) in [
+        ("xai_grok_stt", "de", true),
+        ("assemblyai_streaming", "en", false),
+    ] {
+        let old = json!({
+            "transcription": {"model": model, "language": language},
+            "cloud_stt": {"assemblyai_has_key": true, "xai_grok_has_key": true},
+            "mute_other_apps_mic_while_dictating": mute,
+            "paste_last_hotkey": null,
+            "ui_language": "de",
+            "vocabulary": ["Rune", {"term": "Cappuccino", "sounds_like": ["capuchin"]}]
+        });
+        let file = SettingsFile::new(&serde_json::to_vec(&old).unwrap());
+        let (settings, issue) = AppSettings::load_checked_from(&file.path).unwrap();
+        assert!(issue.is_none());
+        settings.write_to(&file.path).unwrap();
+        let (reopened, issue) = AppSettings::load_checked_from(&file.path).unwrap();
+        assert!(issue.is_none());
+        assert_eq!(reopened.transcription.model.as_str(), model);
+        assert_eq!(reopened.transcription.language, language);
+        assert_eq!(reopened.cloud_stt, settings.cloud_stt);
+        assert!(reopened.cloud_stt.assemblyai_has_key && reopened.cloud_stt.xai_grok_has_key);
+        assert_eq!(reopened.mute_other_apps_mic_while_dictating, mute);
+        assert!(reopened.paste_last_hotkey.is_none());
+        assert_eq!(reopened.ui_language.as_deref(), Some("de"));
+        assert_eq!(reopened.vocabulary.len(), 2);
+        assert!(
+            reopened
+                .vocabulary
+                .iter()
+                .any(|e| e.term == "Cappuccino" && e.sounds_like == ["capuchin"])
+        );
+        assert!(file.backups().is_empty());
+    }
+}

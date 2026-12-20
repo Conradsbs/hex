@@ -28,12 +28,19 @@ pub(crate) enum Effect {
     Mute,
     Duck,
     Pause,
+    MuteOtherAppsMic,
 }
 
 impl Effect {
     /// Restoration order: output is audible again before a session's
     /// callback, and resuming media never delays it.
-    pub(crate) const ALL: [Self; 4] = [Self::Sleep, Self::Mute, Self::Duck, Self::Pause];
+    pub(crate) const ALL: [Self; 5] = [
+        Self::Sleep,
+        Self::MuteOtherAppsMic,
+        Self::Mute,
+        Self::Duck,
+        Self::Pause,
+    ];
 
     pub(crate) const fn index(self) -> usize {
         self as usize
@@ -46,6 +53,7 @@ impl Effect {
 pub(crate) struct Hold {
     pub(crate) dictation: bool,
     pub(crate) audio: RecordingAudioBehavior,
+    pub(crate) mute_other_apps_mic: bool,
 }
 
 impl Hold {
@@ -53,7 +61,14 @@ impl Hold {
         Self {
             dictation: true,
             audio,
+            mute_other_apps_mic: false,
         }
+    }
+
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    pub(crate) const fn with_mute_other_apps_mic(mut self, mute: bool) -> Self {
+        self.mute_other_apps_mic = mute;
+        self
     }
 
     #[cfg_attr(
@@ -64,6 +79,7 @@ impl Hold {
         Self {
             dictation: false,
             audio,
+            mute_other_apps_mic: false,
         }
     }
 
@@ -73,12 +89,15 @@ impl Hold {
             Effect::Mute => self.audio == RecordingAudioBehavior::Mute,
             Effect::Duck => self.audio == RecordingAudioBehavior::Duck,
             Effect::Pause => self.audio == RecordingAudioBehavior::PauseMedia,
+            Effect::MuteOtherAppsMic => self.mute_other_apps_mic,
         }
     }
 
     #[cfg(any(not(target_os = "macos"), test))]
     pub(crate) fn is_empty(self) -> bool {
-        !self.dictation && self.audio == RecordingAudioBehavior::DoNothing
+        !self.dictation
+            && self.audio == RecordingAudioBehavior::DoNothing
+            && !self.mute_other_apps_mic
     }
 }
 

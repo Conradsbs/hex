@@ -99,14 +99,14 @@ impl ModelSlot {
                 let backend = Some(model.backend().clone());
                 #[cfg(target_os = "macos")]
                 let backend = None;
-                let selection = model.gguf_selection().cloned();
+                let selection = model.held_selection().cloned();
                 let model_streams = selection
                     .as_ref()
                     .is_some_and(|selection| streams_somewhere(model, selection));
                 HeldState::Loaded {
                     selection,
                     backend,
-                    streams: model.stream_options().is_some(),
+                    streams: model.can_stream(),
                     model_streams,
                 }
             }

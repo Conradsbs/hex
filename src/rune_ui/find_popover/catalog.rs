@@ -329,6 +329,16 @@ fn general(ui: &Ui, c: &mut Catalog) {
         .about(tr("Lets Hex hear whether a tab is playing"))
         .keywords("permission browser tab pause media system audio");
     }
+    if caps.os == platform::Os::Macos {
+        c.add(
+            g,
+            "mute-other-apps-mic",
+            audio,
+            tr_both("Mute microphone in other apps"),
+        )
+        .about(general::mic_mute_help(ui))
+        .keywords("mute mic microphone call discord zoom meet privacy other apps");
+    }
     let dictation = Some(tr("Dictation"));
     c.add(g, "vocabulary", dictation, tr_both("Vocabulary"))
         .keywords("words names spelling dictionary custom terms replacements");
@@ -366,6 +376,12 @@ fn general(ui: &Ui, c: &mut Catalog) {
     c.add(g, "indicator", dictation, tr_both("Recording indicator"))
         .about(tr("Dictation HUD"))
         .keywords("hud overlay pill waveform position bottom top");
+    c.add(g, "cloud-api-key-assemblyai", dictation, tr_both("AssemblyAI API key"))
+        .about(tr("Cloud speech-to-text API key for AssemblyAI Streaming v3"))
+        .keywords("cloud stt api key assemblyai streaming");
+    c.add(g, "cloud-api-key-xai-grok", dictation, tr_both("xAI Grok API key"))
+        .about(tr("Cloud speech-to-text API key for xAI Grok STT"))
+        .keywords("cloud stt api key xai grok");
     if caps.terminal_paste {
         c.add(
             g,

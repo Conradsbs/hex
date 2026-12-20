@@ -479,7 +479,10 @@ pub(super) fn choose_language(ui: &mut Ui, language: &str) {
         .into_iter()
         .map(|(model, _)| model)
         .find(|model| {
+            // Entering an API key alone is not consent to switch from a
+            // local recognizer to sending a dictation over the network.
             model.available()
+                && !model.runtime.is_cloud()
                 && model.supports_language(language)
                 && ui.picker.installed(model, language)
         });
@@ -1276,6 +1279,19 @@ mod tests {
         open(&mut ui);
         assert_eq!(ui.picker.sort, Sort::Recommended);
         assert!(!ui.picker.supported_only);
+    }
+
+    #[test]
+    fn changing_language_never_silently_switches_local_dictation_to_cloud() {
+        let mut ui = ui_with_installed_model();
+        ui.picker.installed = Some(vec![
+            TranscriptionModelId::ParakeetUnifiedEnglish,
+            TranscriptionModelId::AssemblyAiStreaming,
+            TranscriptionModelId::XaiGrokStt,
+        ]);
+        choose_language(&mut ui, "zh");
+        assert!(ui.is_modal(Modal::Picker));
+        assert!(matches!(&ui.service, super::super::Service::Fixture(sent) if sent.is_empty()));
     }
 
     #[test]

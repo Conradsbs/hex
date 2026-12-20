@@ -403,6 +403,12 @@ impl AudioInput {
     }
 
     pub fn feed_hex_microphone(&self, on: bool) {
+        // Only the dictation listener owns this switch. Opening a meeting
+        // stream or probing a replacement must not retarget call privacy.
+        super::other_apps_mic_mute::set_active_capture_device_uid(
+            if on { self.uid.as_deref() } else { None },
+            &self.device_name,
+        );
         self.hex_microphone.set(on);
     }
 

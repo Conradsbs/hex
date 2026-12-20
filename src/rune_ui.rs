@@ -561,6 +561,7 @@ pub(crate) struct Ui {
     paste_preview: paste_picker::Preview,
     translation_preview: Option<crate::translate::ResultView>,
     capture: Capture,
+    cloud_keys: general::CloudKeyEditor,
     vocabulary: vocabulary::VocabularyEditor,
     /// General's Control with an agent card: each agent's hex skill and the
     /// hex link.
@@ -655,6 +656,7 @@ impl Ui {
             && crate::linux::paste::wayland_offers("xx_hotkey_manager_v1");
         let mut ui = Self::with(settings, Service::Pending(connect));
         ui.error = error;
+        general::refresh_cloud_key_flags(&mut ui.settings);
         #[cfg(target_os = "linux")]
         {
             ui.platform.paste = paste;
@@ -727,6 +729,7 @@ impl Ui {
             paste_preview: paste_picker::Preview::default(),
             translation_preview: None,
             capture: Capture::Idle,
+            cloud_keys: general::CloudKeyEditor::default(),
             vocabulary,
             agent_card: agent_card::AgentCard::default(),
             preparing: None,

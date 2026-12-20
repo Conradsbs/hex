@@ -318,6 +318,9 @@ pub fn run(shutdown: &'static AtomicBool, listener: ListenerConfig, hidden: bool
     // Observing first means a source change during startup still rebuilds
     // the snapshot at the pump's first turn.
     crate::keyboard_input_sources::start(mtm);
+    // Recover any microphone hog-mode or default-input swap left behind if a
+    // previous Hex process crashed mid-dictation.
+    crate::audio::other_apps_mic_mute::restore_on_launch_native();
     // The listener releases the warm microphone while the display sleeps, the
     // session is locked, or the Mac sleeps (#1953); the main run loop delivers
     // those notifications.
@@ -630,6 +633,11 @@ pub fn run(shutdown: &'static AtomicBool, listener: ListenerConfig, hidden: bool
             updater.stop();
             updater.install_on_quit();
         }
+        // Next, before any join that could stall into the exit deadline: a
+        // dictation's default-input swap would otherwise leave every other
+        // app on the silent Hex Microphone after Hex quits. It also fences
+        // off new swaps for the rest of the quit.
+        crate::audio::other_apps_mic_mute::restore_before_exit_native();
         if controller.join().is_err() {
             tracing::error!("meeting controller worker panicked during shutdown");
         }

@@ -770,6 +770,20 @@ pub(super) const SCENES: &[Scene] = &[
         ui.settings.pause_browser_media = true;
         ui.platform.system_audio = false;
     }),
+    ("mac-cloud-dictation", |ui| {
+        *ui = mac_fixture();
+        ui.settings.transcription.model = TranscriptionModelId::XaiGrokStt;
+        ui.settings.cloud_stt.xai_grok_has_key = true;
+        ui.picker.installed = Some(vec![TranscriptionModelId::XaiGrokStt]);
+    }),
+    ("mac-assemblyai-dictation", |ui| {
+        *ui = mac_fixture();
+        ui.settings.transcription.model = TranscriptionModelId::AssemblyAiStreaming;
+        ui.settings.cloud_stt.assemblyai_has_key = true;
+        ui.picker.installed = Some(vec![TranscriptionModelId::AssemblyAiStreaming]);
+        ui.platform.hex_microphone = None;
+        ui.advanced = vec![Pane::General];
+    }),
     ("mac-settings-advanced", |ui| {
         *ui = mac_fixture();
         ui.advanced = vec![Pane::General];
