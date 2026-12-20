@@ -1718,11 +1718,13 @@ mod tests {
                 raw: text.clone(),
                 text,
                 nothing: false,
+                ocr_prompt: None,
                 application: None,
                 bundle_name: None,
                 return_to: None,
                 processing: None,
                 recording: None,
+                paste_audio: None,
                 timings: JobTimings {
                     send_gate: Some(gate),
                     ..processing_job(target).timings
@@ -1731,7 +1733,7 @@ mod tests {
             let result = output_history::deliver_completed(
                 target,
                 completed,
-                &mut paste,
+                &mut |text, mode, _| paste(text, mode),
                 &mut None,
                 None,
                 &mut pending,
